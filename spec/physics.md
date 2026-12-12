@@ -1,0 +1,141 @@
+# Thermo-Catalytic Lattice Gas (TCLG) — Physics Specification v1.0
+
+This document defines the exact, self-contained mathematical transition rules for the **Thermo-Catalytic Lattice Gas (TCLG)** substrate. Both the reference CPU kernel (`src/tclg_cpu.py`) and the GPU kernel (`src/tclg_gpu.py`) MUST implement this specification identically.
+
+---
+
+## 1. Non-Negotiable Axioms ("No-Cheating" Contract)
+
+1. **No High-Level Entities:** The simulation state consists solely of four uniform `(B, H, W)` `uint8` tensors (`matter`, `bonds`, `energy`, `meta`) and a static background energy field `E_field` of shape `(H, W)`. No `Organism`, `Agent`, `Cell`, `Genome`, `reproduce()`, `mutate()`, `fitness()`, or `select()` constructs exist anywhere in the simulation code.
+2. **Strict Mass Conservation:** For every world $b \in \{0, \dots, B-1\}$ and every step $t$:
+   $$M_b(t) = \sum_{y=0}^{H-1} \sum_{x=0}^{W-1} \mathbb{I}[\text{matter}[b, y, x] > 0] = M_b(0)$$
+   with **zero** error. Particles only move via 2-cell swaps and transmute between `RAW_NUTRIENT` (`1`) and functional monomers (`2..15`).
+3. **Strict Bond Symmetry & Validity:** On every step $t$:
+   - `bonds[b, y, x] <= 15` (4-bit mask: `N=1, E=2, S=4, W=8`).
+   - `matter[b, y, x] < 2 => bonds[b, y, x] == 0` (`VACUUM` and `RAW_NUTRIENT` cannot hold covalent bonds).
+   - `(bonds[b, y, x] & E) != 0  <=>  (bonds[b, y, (x+1)%W] & W) != 0`.
+   - `(bonds[b, y, x] & S) != 0  <=>  (bonds[b, (y+1)%H, x] & N) != 0`.
+4. **Strict Thermodynamics & Dissipation:**
+   - Free energy enters exclusively through the spatially inhomogeneous field `energy_inflow * E_field(y, x)`.
+   - Energy dissipates passively to zero across the entire lattice.
+   - All catalytic cycles are strictly net-dissipative ($E_{\text{bond}} + E_{\text{cleave}} - E_{\text{cleave\_ret}} > 0$).
+   - At `energy_inflow = 0`, total energy, total bonds, and total functional monomers decay exponentially to zero (Heat Death).
+5. **Strict Locality & Isotropy:**
+   - Every step updates independent $2\times 2$ Margolus blocks on a torus ($H, W \ge 4$, even).
+   - The block offset $(o_y, o_x)$ cycles through `[(0,0), (1,1), (1,0), (0,1)]` by $t \bmod 4$, ensuring every edge is internal to a block on 50% of all steps and eliminating directional bias.
+   - Inside each $2\times 2$ block, cell processing order is randomly rotated by $\text{rot} \in \{0, 1, 2, 3\}$ from a deterministic counter-based PRNG.
+
+---
+
+## 2. Lattice State Tensors
+
+For a batch of $B$ independent worlds on an $H \times W$ toroidal lattice:
+
+| Tensor | Dtype | Range | Bit Layout / Semantics |
+|---|---|---|---|
+| `matter` | `uint8` | `0..15` | `0`: `VACUUM`, `1`: `RAW_NUTRIENT`, `2..15`: 14 functional monomers |
+| `bonds` | `uint8` | `0..15` | Bitmask: `N=1 (0b0001)`, `E=2 (0b0010)`, `S=4 (0b0100)`, `W=8 (0b1000)` |
+| `energy` | `uint8` | `0..15` | Local free energy quanta (`E_MAX = 15`) |
+| `meta` | `uint8` | `0..15` | Bits `0..1`: `dir` (`0=N, 1=E, 2=S, 3=W`); Bits `2..3`: `flag` (`0=IDLE, 1=EXCITED, 2=ALT, 3=GATED`) |
+
+---
+
+## 3. Complete Table of 14 Functional Monomers (`matter` 2..15)
+
+| ID | Name | Role | Max Valence $V_{\max}$ | Activation Cost $E_{\text{op}}$ | Decay Mult $\alpha_m$ | Local Rule (strictly inside $2\times 2$ Margolus block) |
+|---:|---|---|---:|---:|---:|---|
+| `0` | `VACUUM` | Empty | 0 | — | — | Empty lattice site |
+| `1` | `RAW_NUTRIENT` | Raw Mass | 0 | — | — | Inert raw material; cannot form covalent bonds |
+| `2` | `MEMB` | Structural | 2 | 0 | 0.5 | Hydrophobic barrier. When bonded (`bonds != 0`), reduces passive diffusion in the block by `memb_barrier` (default `0.05`) and resists thermal bond breaking (`0.5x` when bonded to `MEMB`). |
+| `3` | `ANCHOR` | Structural | 3 | 0 | 0.6 | Structural scaffold & branch hub. Halves thermal bond-breaking rate on incident bonds (`0.5x`) and doubles `affinity_bias` attraction weight for adjacent free particles. |
+| `4` | `HARV` | Energy | 2 | 0 | 1.0 | Absorbs `+2` energy with prob `min(1, energy_inflow * E_field)`. In sub-phase 2, if `energy >= 3`, transfers `1` energy unit to a bonded neighbor in the block (preferring `meta.dir`), setting receiver `flag=1`. If no bonded neighbor is in the block, `energy >= 4`, and no bonded `MEMB` is in the block, transfers `1` energy via collisional contact to an adjacent matter cell (`matter >= 1`, `e_nbr < e_self - 1`). |
+| `5` | `WIRE` | Energy | 2 | 0 | 1.0 | Directional conductor. If `energy >= 2`, transfers `min(2, energy - 1)` energy to a bonded neighbor in the block, preferring `meta.dir` (avoiding immediate reversal when possible), updating receiver `meta.dir` to travel direction and `flag=1`. |
+| `6` | `STORE` | Energy | 2 | 0 | 1.0 | Energy capacitor. Experiences `0.5x` passive energy dissipation. In sub-phase 2, if `energy >= 2`, transfers `1..2` energy to a bonded catalytic/control neighbor (`matter >= 7`) whose energy is below `6`. |
+| `7` | `SYNTH` | Catalytic | 2 | `E_synth` (4) | 1.0 | Template-directed transmutator. If `energy >= E_synth` and block contains a `RAW_NUTRIENT` cell $u$ and a functional monomer template $v$ ($v \neq \text{self}$, `matter[v] >= 2`): deducts `E_synth`, sets `matter[u] = matter[v]` (with thermal copy error prob `p_copy_err(T)` producing uniform random `2..15`), `meta[u] = 0`. Does **not** form a bond. |
+| `8` | `BOND` | Catalytic | 2 | `E_bond` (3) | 1.0 | Covalent ligase. If `energy >= E_bond` and block has an unbonded internal edge $(u, v)$ where `matter[u] >= 2`, `matter[v] >= 2`, `popcount(bonds[u]) < V_max[u]`, and `popcount(bonds[v]) < V_max[v]`: deducts `E_bond` and forms the symmetric covalent bond $(u, v)$. |
+| `9` | `CLEAVE` | Catalytic | 2 | `E_cleave` (1) | 1.0 | Covalent lyase / protease. If `energy >= E_cleave` and block has a bonded internal edge $(u, v)$ (prefers an edge not incident to `self`; cleaves an incident edge only if `flag == 2`): deducts `E_cleave`, breaks bond $(u, v)$ symmetrically, and adds `E_cleave_ret` (default `2`, capped at 15) to `self.energy`. Net cycle `BOND + CLEAVE` dissipates $E_{\text{bond}} + E_{\text{cleave}} - E_{\text{cleave\_ret}} = 2 > 0$. |
+| `10` | `PUMP_M` | Catalytic | 2 | `E_pump_m` (2) | 1.0 | Active matter transporter. If `energy >= E_pump_m`, finds an internal edge $(u, v)$ of two unbonded cells (`bonds[u] == bonds[v] == 0`, `matter[u] != matter[v]`, preferring to move `RAW_NUTRIENT` along `meta.dir`), deducts `E_pump_m`, and swaps `(matter, energy, meta)` of $u, v$, bypassing `MEMB` diffusion barriers. |
+| `11` | `PUMP_E` | Catalytic | 2 | `E_pump_e` (1) | 1.0 | Active energy pump. If `energy >= E_pump_e + 2`, transfers `2` energy units to the adjacent cell in the block along `meta.dir` (or first neighbor in rotated order), even across an unbonded gap or into/through `MEMB`, dissipating `E_pump_e`. |
+| `12` | `IF_EQ` | Control | 2 | `E_ctrl` (1) | 1.0 | Chemical comparator. If `energy >= E_ctrl + 1`: checks whether any two of the other 3 cells in the block share the same `matter > 0`. If equal, deducts `E_ctrl` and forwards `1` energy to bonded neighbor along `meta.dir` with `flag=1`; else rotates `meta.dir = (dir + 1) % 4`, deducts `E_ctrl`, and forwards `1` energy with `flag=2`. |
+| `13` | `SPLIT_E` | Control | 3 | `E_ctrl` (1) | 1.0 | Energy fork. If `energy >= E_ctrl + 2` and `self` has two bonded neighbors $u, v$ inside the block: deducts `E_ctrl`, splits remaining energy (up to `2` each) to $u$ and $v$, setting their `flag=1`. |
+| `14` | `TURN` | Control | 2 | 0 | 1.0 | Directional deflector. If `energy >= 2`: rotates `meta.dir = (dir + 1) % 4` and transfers `1` energy unit to the bonded neighbor in the new direction (if inside the block), updating receiver `meta.dir` and `flag=1`. |
+| `15` | `GATE` | Control | 2 | 0 | 1.0 | Allosteric substrate valve. If `energy >= 2` AND at least one `RAW_NUTRIENT` (`matter == 1`) is present in the $2\times 2$ block: transfers `min(2, energy - 1)` energy to a bonded neighbor in the block (preferring `meta.dir`) with `flag=1`. Otherwise holds energy (blocks flow). |
+
+---
+
+## 4. Thermodynamic Rates & Default Parameters
+
+Temperature $T \ge 0$ controls thermal noise. All probabilities are clamped to $[0.0, 1.0]$.
+
+| Parameter | Symbol | Default | Formula / Meaning |
+|---|---|---:|---|
+| Temperature | $T$ | `0.02` | Dimensionless thermal noise scale |
+| Energy inflow | `energy_inflow` | `0.25` | Peak harvesting rate at `E_field == 1.0` |
+| Background inflow ratio | `bg_inflow_ratio` | `0.15` | Weak abiotic energy absorption on non-`HARV` matter (`matter >= 1`) in hydrothermal core |
+| Passive dissipation | `p_diss` | `0.04` | Per-step probability of losing 1 energy unit (`0.5x` on `STORE`) |
+| Thermal bond breaking | `p_break` | `T` | Per-exposure probability of severing an internal bond (`0.5x` if incident to `ANCHOR` or between two `MEMB`). Effective per-step rate $\approx 0.5 \cdot p_{\text{break}}$. |
+| Thermal monomer decay | `p_decay` | `0.5 * T` | Per-step probability that an **unbonded** monomer (`bonds == 0`) decays to `RAW_NUTRIENT`, multiplied by $\alpha_m$. |
+| Thermal copy error | `p_copy_err` | `min(0.25, 0.5 * T)` | Probability that `SYNTH` produces a random monomer `2..15` instead of exact template copy. |
+| Abiotic synthesis | `p_abiotic` | `0.002` | Per-step probability that a `RAW_NUTRIENT` with `energy >= E_synth` spontaneously transmutes into a random monomer `2..15` (pays `E_synth`). |
+| Base diffusion rate | `p_diff` | `0.5` | Base swap probability for eligible unbonded pairs. |
+| Membrane barrier | `memb_barrier` | `0.05` | Multiplier on `p_diff` when the $2\times 2$ block contains any bonded `MEMB`. |
+| Affinity bias | `affinity_bias` | `0.4` | $\in [0.0, 1.0]$. Suppresses diffusion of free particles *away* from bonded polymers in the block by factor $(1 - 0.8 \cdot \text{affinity\_bias})$. |
+| Catalytic costs | `E_synth, E_bond, E_cleave, E_cleave_ret, E_pump_m, E_pump_e, E_ctrl` | `4, 3, 1, 2, 2, 1, 1` | Integer energy costs (`E_bond + E_cleave - E_cleave_ret = 2 > 0`). |
+
+---
+
+## 5. Exact 2×2 Margolus Block Indexing & Sub-Phases
+
+### 5.1 Block Geometry
+At step $t$, let $(o_y, o_x) = \text{OFFSETS}[t \bmod 4]$ where $\text{OFFSETS} = [(0,0), (1,1), (1,0), (0,1)]$.
+For block $(b_y, b_x)$ with $b_y \in [0, H/2), b_x \in [0, W/2)$, the 4 cells are indexed clockwise:
+- Slot `0` (TL): `(y0, x0) = ((2*by + oy) % H, (2*bx + ox) % W)`
+- Slot `1` (TR): `(y0, x1) = ((2*by + oy) % H, (2*bx + ox + 1) % W)`
+- Slot `2` (BR): `(y1, x1) = ((2*by + oy + 1) % H, (2*bx + ox + 1) % W)`
+- Slot `3` (BL): `(y1, x0) = ((2*by + oy + 1) % H, (2*bx + ox) % W)`
+
+The 4 internal edges are:
+- Edge `0` (Top): `(0, 1)` with bond bits `(E=2, W=8)`, direction `0->1` is `E(1)`, `1->0` is `W(3)`
+- Edge `1` (Right): `(1, 2)` with bond bits `(S=4, N=1)`, direction `1->2` is `S(2)`, `2->1` is `N(0)`
+- Edge `2` (Bottom): `(2, 3)` with bond bits `(W=8, E=2)`, direction `2->3` is `W(3)`, `3->2` is `E(1)`
+- Edge `3` (Left): `(3, 0)` with bond bits `(N=1, S=4)`, direction `3->0` is `N(0)`, `0->3` is `S(2)`
+
+### 5.2 Deterministic Counter-Based PRNG
+Each block `(b, by, bx)` at step `t` initializes a 32-bit state `s` from `(seed, b, t, by, bx)` using the MurmurHash3 32-bit finalizer (`hash32`):
+```text
+hash32(x):
+    x ^= x >> 16
+    x = (x * 0x7FEB352D) & 0xFFFFFFFF
+    x ^= x >> 15
+    x = (x * 0x846CA68B) & 0xFFFFFFFF
+    x ^= x >> 16
+    return x
+```
+Successive random numbers advance `s = (s + 0x9E3779B9) & 0xFFFFFFFF` and output `hash32(s)`. Uniform floats in $[0, 1)$ are computed as `(u32 & 0xFFFFFF) / 16777216.0`.
+
+### 5.3 Sub-Phase Execution Order
+Within each independent $2\times 2$ block, draw `rot = rng_u32() & 3`:
+1. **Sub-phase 1 (Energy Inflow, Dissipation & Abiotic Seeding):** Process slots `i = (k + rot) & 3` for `k = 0..3`.
+2. **Sub-phase 2 (Conduction, Control & Catalysis):** Process slots `i = (k + rot) & 3` for `k = 0..3`.
+3. **Sub-phase 3 (Thermal Bond Breaking & Unbonded Monomer Decay):**
+   - Process internal edges `e = (k + rot) & 3` for `k = 0..3`: break bond symmetrically with effective probability $p_{\text{break}}$.
+   - Process slots `i = (k + rot) & 3` for `k = 0..3`: if `matter[i] >= 2` and `bonds[i] == 0`, decay to `RAW_NUTRIENT` (`1`) with probability $p_{\text{decay}} \cdot \alpha_m$.
+4. **Sub-phase 4 (Passive Diffusion & Affinity Bias):**
+   - Draw `axis = rng_u32() & 1`: if `0`, evaluate horizontal edges `(0, 1)` and `(3, 2)`; if `1`, evaluate vertical edges `(0, 3)` and `(1, 2)`.
+   - Only swap unbonded pairs (`bonds[u] == 0` and `bonds[v] == 0`), applying `memb_barrier` and `affinity_bias`.
+
+---
+
+## 6. Proof Sketch of Heat Death (`energy_inflow = 0`)
+
+Define the nonnegative potential:
+$$\Phi(t) = \sum_{b, y, x} \text{energy}[b, y, x] + 2 \cdot N_{\text{bonds}}(t)$$
+When `energy_inflow = 0`:
+- No energy enters from `E_field`.
+- `BOND` reduces `energy` by $E_{\text{bond}} = 3$ and increases $2 N_{\text{bonds}}$ by $+2$, so $\Delta \Phi = -1 < 0$.
+- `CLEAVE` changes `energy` by $E_{\text{cleave\_ret}} - E_{\text{cleave}} = +1$ and reduces $2 N_{\text{bonds}}$ by $-2$, so $\Delta \Phi = -1 < 0$.
+- All other catalytic operations decrease `energy` and leave $N_{\text{bonds}}$ unchanged ($\Delta \Phi \le 0$).
+- Passive dissipation ($p_{\text{diss}} > 0$) and thermal bond breaking ($p_{\text{break}} > 0$) strictly decrease $\Phi(t)$ in expectation at an exponential rate.
+- Once $N_{\text{bonds}}(t) \to 0$ and `energy` $\to 0$, all remaining monomers are unbonded and decay to `RAW_NUTRIENT` at rate $p_{\text{decay}} \cdot \alpha_m > 0$.
+
+Therefore, at `energy_inflow = 0` and $T > 0, p_{\text{diss}} > 0$, the lattice inevitably undergoes **Heat Death** to an inert gas of `RAW_NUTRIENT` and `VACUUM`.

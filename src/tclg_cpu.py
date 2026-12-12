@@ -1,0 +1,750 @@
+"""Reference CPU implementation (NumPy) of Thermo-Catalytic Lattice Gas (TCLG) v1.0.
+
+Strictly adheres to spec/physics.md:
+- Uniform (B, H, W) uint8 state tensors: matter, bonds, energy, meta.
+- Strict mass conservation, strict bond symmetry, strict thermodynamics, strict 2x2 Margolus locality.
+- Deterministic stateless counter-based PRNG (hash32) for exact CPU/GPU reproducibility.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import numpy as np
+
+# Matter type IDs (0..15)
+VACUUM = 0
+RAW_NUTRIENT = 1
+MEMB = 2
+ANCHOR = 3
+HARV = 4
+WIRE = 5
+STORE = 6
+SYNTH = 7
+BOND = 8
+CLEAVE = 9
+PUMP_M = 10
+PUMP_E = 11
+IF_EQ = 12
+SPLIT_E = 13
+TURN = 14
+GATE = 15
+
+NUM_MONOMER_TYPES = 14  # IDs 2..15
+
+# Bond bitmasks
+BOND_N = 1
+BOND_E = 2
+BOND_S = 4
+BOND_W = 8
+
+E_MAX = 15
+
+# Margolus 2x2 offsets cycling over t % 4
+MARGOLUS_OFFSETS = ((0, 0), (1, 1), (1, 0), (0, 1))
+
+# Lookup tables
+POPCOUNT4 = np.array(
+    [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4], dtype=np.uint8
+)
+V_MAX = np.array(
+    [0, 0, 2, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 2], dtype=np.uint8
+)
+DECAY_MULT = np.array(
+    [0.0, 0.0, 0.5, 0.6, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+    dtype=np.float32,
+)
+
+
+@dataclass(frozen=True)
+class PhysicsParams:
+    """Physical constants for TCLG v1.0 (see spec/physics.md)."""
+
+    temperature: float = 0.02
+    energy_inflow: float = 0.25
+    bg_inflow_ratio: float = 0.15
+    p_diss: float = 0.04
+    p_abiotic: float = 0.002
+    p_diff: float = 0.5
+    memb_barrier: float = 0.05
+    affinity_bias: float = 0.4
+    e_synth: int = 4
+    e_bond: int = 3
+    e_cleave: int = 1
+    e_cleave_ret: int = 2
+    e_pump_m: int = 2
+    e_pump_e: int = 1
+    e_ctrl: int = 1
+
+    def __post_init__(self) -> None:
+        if self.e_bond + self.e_cleave - self.e_cleave_ret <= 0:
+            raise ValueError(
+                "Thermodynamic violation: E_bond + E_cleave - E_cleave_ret must be > 0"
+            )
+        if not (0.0 <= self.affinity_bias <= 1.0):
+            raise ValueError("affinity_bias must be in [0.0, 1.0]")
+        if self.temperature < 0.0:
+            raise ValueError("temperature must be >= 0.0")
+
+
+@dataclass
+class LatticeState:
+    """Batch of B independent (H, W) toroidal lattices."""
+
+    matter: np.ndarray  # (B, H, W) uint8
+    bonds: np.ndarray   # (B, H, W) uint8
+    energy: np.ndarray  # (B, H, W) uint8
+    meta: np.ndarray    # (B, H, W) uint8
+    e_field: np.ndarray # (H, W) float32 in [0, 1]
+    step: int = 0
+
+
+def make_hydrothermal_field(height: int, width: int) -> np.ndarray:
+    """Create a spatially inhomogeneous background energy field in [0, 1].
+
+    Produces a smooth hydrothermal band along the y-axis with localized peaks
+    so parts of the lattice are energy-rich and parts are energy-poor.
+    """
+    yy = np.linspace(0.0, 2.0 * np.pi, height, endpoint=False, dtype=np.float32)
+    xx = np.linspace(0.0, 2.0 * np.pi, width, endpoint=False, dtype=np.float32)
+    gy, gx = np.meshgrid(yy, xx, indexing="ij")
+    # Concentrated hydrothermal zone: sharp positive band + mild modulation
+    band = np.maximum(0.0, np.cos(gy)) ** 2
+    mod = 0.7 + 0.3 * np.cos(gx)
+    field = np.clip(band * mod, 0.0, 1.0).astype(np.float32)
+    return field
+
+
+def _hash32(x: np.ndarray) -> np.ndarray:
+    """MurmurHash3 32-bit finalizer (vectorized uint32)."""
+    x = x.astype(np.uint32, copy=False)
+    x = x ^ (x >> np.uint32(16))
+    x = (x * np.uint32(0x7FEB352D)) & np.uint32(0xFFFFFFFF)
+    x = x ^ (x >> np.uint32(15))
+    x = (x * np.uint32(0x846CA68B)) & np.uint32(0xFFFFFFFF)
+    x = x ^ (x >> np.uint32(16))
+    return x
+
+
+class _BlockPRNG:
+    """Deterministic stateless-seeded per-block uint32 PRNG stream."""
+
+    def __init__(self, seed: int, batch: int, bh: int, bw: int, step: int) -> None:
+        b_idx = np.arange(batch, dtype=np.uint32)[:, None, None]
+        y_idx = np.arange(bh, dtype=np.uint32)[None, :, None]
+        x_idx = np.arange(bw, dtype=np.uint32)[None, None, :]
+        s = np.uint32(seed & 0xFFFFFFFF)
+        s = _hash32(s ^ (b_idx * np.uint32(0x9E3779B1)))
+        s = _hash32(s ^ np.uint32(((step & 0xFFFFFFFF) * 0x85EBCA77) & 0xFFFFFFFF))
+        s = _hash32(s ^ (y_idx * np.uint32(0xC2B2AE3D)))
+        s = _hash32(s ^ (x_idx * np.uint32(0x27D4EB2F)))
+        self.state = s
+
+    def next_u32(self) -> np.ndarray:
+        self.state = (self.state + np.uint32(0x9E3779B9)) & np.uint32(0xFFFFFFFF)
+        return _hash32(self.state)
+
+    def next_f32(self) -> np.ndarray:
+        u = self.next_u32() & np.uint32(0xFFFFFF)
+        return (u.astype(np.float32)) * np.float32(1.0 / 16777216.0)
+
+
+def init_lattice(
+    batch: int,
+    height: int,
+    width: int,
+    seed: int = 42,
+    nutrient_density: float = 0.45,
+    monomer_density: float = 0.05,
+    e_field: np.ndarray | None = None,
+) -> LatticeState:
+    """Initialize a batch of random prebiotic lattices with ZERO initial bonds."""
+    if height < 4 or width < 4 or (height % 2) != 0 or (width % 2) != 0:
+        raise ValueError("height and width must be even integers >= 4")
+    if nutrient_density + monomer_density > 1.0:
+        raise ValueError("nutrient_density + monomer_density must be <= 1.0")
+
+    rng = np.random.default_rng(seed)
+    u = rng.random((batch, height, width), dtype=np.float32)
+
+    matter = np.zeros((batch, height, width), dtype=np.uint8)
+    matter[u < nutrient_density] = RAW_NUTRIENT
+    monomer_mask = (u >= nutrient_density) & (u < nutrient_density + monomer_density)
+    matter[monomer_mask] = rng.integers(
+        2, 16, size=int(monomer_mask.sum()), dtype=np.uint8
+    )
+
+    bonds = np.zeros((batch, height, width), dtype=np.uint8)
+    energy = np.zeros((batch, height, width), dtype=np.uint8)
+    meta = np.zeros((batch, height, width), dtype=np.uint8)
+
+    if e_field is None:
+        e_field = make_hydrothermal_field(height, width)
+    else:
+        e_field = np.asarray(e_field, dtype=np.float32)
+        if e_field.shape != (height, width):
+            raise ValueError(f"e_field shape must be {(height, width)}")
+
+    return LatticeState(
+        matter=matter,
+        bonds=bonds,
+        energy=energy,
+        meta=meta,
+        e_field=e_field,
+        step=0,
+    )
+
+
+def _pack_blocks(arr: np.ndarray, oy: int, ox: int) -> np.ndarray:
+    """Extract 2x2 Margolus blocks into shape (4, B, BH, BW) clockwise [TL, TR, BR, BL]."""
+    rolled = np.roll(arr, shift=(-oy, -ox), axis=(1, 2))
+    b, h, w = rolled.shape
+    v = rolled.reshape(b, h // 2, 2, w // 2, 2)
+    out = np.empty((4, b, h // 2, w // 2), dtype=arr.dtype)
+    out[0] = v[:, :, 0, :, 0]  # TL
+    out[1] = v[:, :, 0, :, 1]  # TR
+    out[2] = v[:, :, 1, :, 1]  # BR
+    out[3] = v[:, :, 1, :, 0]  # BL
+    return out
+
+
+def _unpack_blocks(blocks: np.ndarray, oy: int, ox: int) -> np.ndarray:
+    """Restore (4, B, BH, BW) clockwise blocks back into (B, H, W)."""
+    _, b, bh, bw = blocks.shape
+    v = np.empty((b, bh, 2, bw, 2), dtype=blocks.dtype)
+    v[:, :, 0, :, 0] = blocks[0]
+    v[:, :, 0, :, 1] = blocks[1]
+    v[:, :, 1, :, 1] = blocks[2]
+    v[:, :, 1, :, 0] = blocks[3]
+    flat = v.reshape(b, bh * 2, bw * 2)
+    return np.roll(flat, shift=(oy, ox), axis=(1, 2))
+
+
+def _pack_field_blocks(field: np.ndarray, oy: int, ox: int) -> np.ndarray:
+    """Extract 2x2 Margolus blocks of static (H, W) field into (4, 1, BH, BW)."""
+    rolled = np.roll(field, shift=(-oy, -ox), axis=(0, 1))
+    h, w = rolled.shape
+    v = rolled.reshape(h // 2, 2, w // 2, 2)
+    out = np.empty((4, 1, h // 2, w // 2), dtype=np.float32)
+    out[0, 0] = v[:, 0, :, 0]
+    out[1, 0] = v[:, 0, :, 1]
+    out[2, 0] = v[:, 1, :, 1]
+    out[3, 0] = v[:, 1, :, 0]
+    return out
+
+
+def _gather_slot(arr: np.ndarray, slot: np.ndarray) -> np.ndarray:
+    """Gather arr[slot, b, by, bx] for arr of shape (4, B, BH, BW) and slot of shape (B, BH, BW)."""
+    return np.take_along_axis(arr, slot[None, ...], axis=0)[0]
+
+
+def _scatter_slot(arr: np.ndarray, slot: np.ndarray, val: np.ndarray) -> None:
+    """Scatter val of shape (B, BH, BW) into arr[slot, b, by, bx] in-place."""
+    np.put_along_axis(arr, slot[None, ...], val[None, ...], axis=0)
+
+
+def step_lattice(
+    state: LatticeState,
+    params: PhysicsParams,
+    seed: int = 0,
+) -> LatticeState:
+    """Advance the lattice state by exactly 1 Margolus 2x2 step (in-place on state tensors)."""
+    t = state.step
+    oy, ox = MARGOLUS_OFFSETS[t & 3]
+    b_size, h, w = state.matter.shape
+    bh, bw = h // 2, w // 2
+
+    m = _pack_blocks(state.matter, oy, ox)
+    bo = _pack_blocks(state.bonds, oy, ox)
+    en = _pack_blocks(state.energy, oy, ox)
+    me = _pack_blocks(state.meta, oy, ox)
+    ef = np.broadcast_to(_pack_field_blocks(state.e_field, oy, ox), (4, b_size, bh, bw))
+
+    rng = _BlockPRNG(seed=seed, batch=b_size, bh=bh, bw=bw, step=t)
+    rot = (rng.next_u32() & np.uint32(3)).astype(np.int64)
+
+    temp = np.float32(params.temperature)
+    p_break_base = np.float32(min(1.0, params.temperature))
+    p_decay_base = np.float32(min(1.0, 0.5 * params.temperature))
+    p_copy_err = np.float32(min(0.25, 0.5 * params.temperature))
+    inflow = np.float32(params.energy_inflow)
+    bg_ratio = np.float32(params.bg_inflow_ratio)
+    p_diss = np.float32(params.p_diss)
+    p_abiotic = np.float32(params.p_abiotic)
+
+    # ------------------------------------------------------------------
+    # Sub-phase 1: Energy Harvesting, Passive Dissipation & Abiotic Seeding
+    # ------------------------------------------------------------------
+    for k in range(4):
+        s = (rot + k) & 3
+        ms = _gather_slot(m, s)
+        es = _gather_slot(en, s)
+        mes = _gather_slot(me, s)
+        efs = _gather_slot(ef, s)
+
+        u_harv = rng.next_f32()
+        u_diss = rng.next_f32()
+        u_abio = rng.next_f32()
+        r_abio_type = rng.next_u32()
+
+        if params.energy_inflow > 0.0:
+            is_harv = ms == HARV
+            is_other_matter = (ms >= RAW_NUTRIENT) & (~is_harv)
+
+            p_h = np.minimum(np.float32(1.0), inflow * efs)
+            gain_h = is_harv & (u_harv < p_h)
+            es = np.where(gain_h, np.minimum(E_MAX, es.astype(np.int16) + 2).astype(np.uint8), es)
+
+            p_bg = np.minimum(np.float32(1.0), inflow * bg_ratio * efs)
+            gain_bg = is_other_matter & (u_harv < p_bg)
+            es = np.where(gain_bg, np.minimum(E_MAX, es.astype(np.int16) + 1).astype(np.uint8), es)
+
+        # Passive dissipation
+        p_d = np.where(ms == STORE, p_diss * np.float32(0.5), p_diss)
+        lose_e = (es > 0) & (u_diss < p_d)
+        es = np.where(lose_e, es - np.uint8(1), es)
+
+        # Abiotic spontaneous monomer synthesis (strictly mass-conserving & energy-paid)
+        if params.p_abiotic > 0.0:
+            can_abio = (ms == RAW_NUTRIENT) & (es >= params.e_synth) & (u_abio < p_abiotic)
+            new_type = ((r_abio_type % np.uint32(NUM_MONOMER_TYPES)) + np.uint32(2)).astype(np.uint8)
+            ms = np.where(can_abio, new_type, ms)
+            es = np.where(can_abio, es - np.uint8(params.e_synth), es)
+            mes = np.where(can_abio, np.uint8(0), mes)
+
+        _scatter_slot(m, s, ms)
+        _scatter_slot(en, s, es)
+        _scatter_slot(me, s, mes)
+
+    # ------------------------------------------------------------------
+    # Sub-phase 2: Conduction, Control & Catalysis (rotated slot order)
+    # ------------------------------------------------------------------
+    for k in range(4):
+        s = (rot + k) & 3
+        cw = (s + 1) & 3
+        ccw = (s + 3) & 3
+        diag = (s + 2) & 3
+
+        # Directions and bond bits relative to slot s
+        cw_dir = ((s + 1) & 3).astype(np.uint8)
+        ccw_dir = ((s + 2) & 3).astype(np.uint8)
+        cw_self_bit = (np.uint8(1) << cw_dir).astype(np.uint8)
+        cw_nbr_bit = (np.uint8(1) << ((s + 3) & 3)).astype(np.uint8)
+        ccw_self_bit = (np.uint8(1) << ccw_dir).astype(np.uint8)
+        ccw_nbr_bit = (np.uint8(1) << (s & 3)).astype(np.uint8)
+
+        # Gather all 4 slots in local frame (s, cw, diag, ccw)
+        ms = _gather_slot(m, s)
+        bs = _gather_slot(bo, s)
+        es = _gather_slot(en, s)
+        mes = _gather_slot(me, s)
+
+        mcw = _gather_slot(m, cw)
+        bcw = _gather_slot(bo, cw)
+        ecw = _gather_slot(en, cw)
+        mecw = _gather_slot(me, cw)
+
+        mccw = _gather_slot(m, ccw)
+        bccw = _gather_slot(bo, ccw)
+        eccw = _gather_slot(en, ccw)
+        meccw = _gather_slot(me, ccw)
+
+        mdiag = _gather_slot(m, diag)
+        bdiag = _gather_slot(bo, diag)
+        ediag = _gather_slot(en, diag)
+        mediag = _gather_slot(me, diag)
+
+        # Draw fixed PRNG values for this slot
+        u_err = rng.next_f32()
+        r_err_type = rng.next_u32()
+
+        s_dir = mes & np.uint8(3)
+        s_flag = (mes >> np.uint8(2)) & np.uint8(3)
+        bonded_cw = (bs & cw_self_bit) != 0
+        bonded_ccw = (bs & ccw_self_bit) != 0
+
+        # Helper to choose preferred bonded neighbor (cw vs ccw) given s_dir
+        pref_cw = (s_dir == cw_dir)
+        pref_ccw = (s_dir == ccw_dir)
+        # Pick cw if bonded_cw and (pref_cw or not bonded_ccw); else ccw if bonded_ccw
+        pick_cw = bonded_cw & (pref_cw | (~bonded_ccw))
+        pick_ccw = (~pick_cw) & bonded_ccw
+
+        # --- HARV (4): push 1 energy to bonded neighbor if energy >= 3,
+        #     or collisional transfer (energy >= 4) to adjacent matter if no bonded neighbor in block ---
+        act_harv = (ms == HARV) & (es >= 3) & (bonded_cw | bonded_ccw)
+        harv_cw = act_harv & pick_cw & (ecw < E_MAX)
+        harv_ccw = act_harv & pick_ccw & (eccw < E_MAX)
+        es = np.where(harv_cw | harv_ccw, es - np.uint8(1), es)
+        ecw = np.where(harv_cw, ecw + np.uint8(1), ecw)
+        mecw = np.where(harv_cw, (cw_dir | np.uint8(4)), mecw)
+        eccw = np.where(harv_ccw, eccw + np.uint8(1), eccw)
+        meccw = np.where(harv_ccw, (ccw_dir | np.uint8(4)), meccw)
+
+        # Collisional transfer from high-energy HARV when not bonded inside block (blocked by bonded MEMB)
+        block_has_memb = (
+            ((ms == MEMB) & (bs != 0))
+            | ((mcw == MEMB) & (bcw != 0))
+            | ((mccw == MEMB) & (bccw != 0))
+            | ((mdiag == MEMB) & (bdiag != 0))
+        )
+        harv_coll = (ms == HARV) & (~(bonded_cw | bonded_ccw)) & (~block_has_memb) & (es >= 4)
+        hcoll_cw = harv_coll & (mcw >= RAW_NUTRIENT) & (ecw + np.uint8(1) < es) & (ecw < E_MAX)
+        hcoll_ccw = harv_coll & (~hcoll_cw) & (mccw >= RAW_NUTRIENT) & (eccw + np.uint8(1) < es) & (eccw < E_MAX)
+        es = np.where(hcoll_cw | hcoll_ccw, es - np.uint8(1), es)
+        ecw = np.where(hcoll_cw, ecw + np.uint8(1), ecw)
+        eccw = np.where(hcoll_ccw, eccw + np.uint8(1), eccw)
+
+        # --- WIRE (5): conduct min(2, energy-1) along bond preferring dir ---
+        act_wire = (ms == WIRE) & (es >= 2) & (bonded_cw | bonded_ccw)
+        wire_amt = np.minimum(np.uint8(2), np.where(es >= 2, es - np.uint8(1), np.uint8(0)))
+        wire_cw = act_wire & pick_cw & (ecw < E_MAX)
+        wire_ccw = act_wire & pick_ccw & (eccw < E_MAX)
+        tx_cw = np.minimum(wire_amt, (E_MAX - ecw).astype(np.uint8))
+        tx_ccw = np.minimum(wire_amt, (E_MAX - eccw).astype(np.uint8))
+        es = np.where(wire_cw, es - tx_cw, es)
+        ecw = np.where(wire_cw, ecw + tx_cw, ecw)
+        mecw = np.where(wire_cw, (cw_dir | np.uint8(4)), mecw)
+        es = np.where(wire_ccw, es - tx_ccw, es)
+        eccw = np.where(wire_ccw, eccw + tx_ccw, eccw)
+        meccw = np.where(wire_ccw, (ccw_dir | np.uint8(4)), meccw)
+
+        # --- STORE (6): supply 1..2 energy to bonded catalytic/control neighbor with e < 6 ---
+        act_store = (ms == STORE) & (es >= 2)
+        need_cw = act_store & bonded_cw & (mcw >= SYNTH) & (ecw < 6)
+        need_ccw = act_store & (~need_cw) & bonded_ccw & (mccw >= SYNTH) & (eccw < 6)
+        st_amt = np.minimum(np.uint8(2), np.where(es >= 2, es - np.uint8(1), np.uint8(0)))
+        es = np.where(need_cw, es - st_amt, es)
+        ecw = np.where(need_cw, np.minimum(E_MAX, ecw.astype(np.int16) + st_amt).astype(np.uint8), ecw)
+        es = np.where(need_ccw, es - st_amt, es)
+        eccw = np.where(need_ccw, np.minimum(E_MAX, eccw.astype(np.int16) + st_amt).astype(np.uint8), eccw)
+
+        # --- SYNTH (7): template-directed transmutation of RAW_NUTRIENT ---
+        act_synth = (ms == SYNTH) & (es >= params.e_synth)
+        # Find a RAW_NUTRIENT among (cw, ccw, diag) and a template (>= 2) among the remaining two
+        nut_cw = mcw == RAW_NUTRIENT
+        nut_ccw = (~nut_cw) & (mccw == RAW_NUTRIENT)
+        nut_diag = (~nut_cw) & (~nut_ccw) & (mdiag == RAW_NUTRIENT)
+        has_nut = nut_cw | nut_ccw | nut_diag
+
+        # Pick template monomer (functional monomer >= 2 among the other 2 slots)
+        tmpl = np.zeros_like(ms)
+        # If nutrient is at cw, check ccw then diag
+        tmpl = np.where(nut_cw & (mccw >= 2), mccw, tmpl)
+        tmpl = np.where(nut_cw & (tmpl == 0) & (mdiag >= 2), mdiag, tmpl)
+        # If nutrient is at ccw, check cw then diag
+        tmpl = np.where(nut_ccw & (mcw >= 2), mcw, tmpl)
+        tmpl = np.where(nut_ccw & (tmpl == 0) & (mdiag >= 2), mdiag, tmpl)
+        # If nutrient is at diag, check cw then ccw
+        tmpl = np.where(nut_diag & (mcw >= 2), mcw, tmpl)
+        tmpl = np.where(nut_diag & (tmpl == 0) & (mccw >= 2), mccw, tmpl)
+
+        fire_synth = act_synth & has_nut & (tmpl >= 2)
+        err_type = ((r_err_type % np.uint32(NUM_MONOMER_TYPES)) + np.uint32(2)).astype(np.uint8)
+        prod = np.where(u_err < p_copy_err, err_type, tmpl)
+
+        es = np.where(fire_synth, es - np.uint8(params.e_synth), es)
+        mcw = np.where(fire_synth & nut_cw, prod, mcw)
+        mecw = np.where(fire_synth & nut_cw, np.uint8(0), mecw)
+        mccw = np.where(fire_synth & nut_ccw, prod, mccw)
+        meccw = np.where(fire_synth & nut_ccw, np.uint8(0), meccw)
+        mdiag = np.where(fire_synth & nut_diag, prod, mdiag)
+        mediag = np.where(fire_synth & nut_diag, np.uint8(0), mediag)
+
+        # --- BOND (8): form symmetric covalent bond on an internal edge ---
+        act_bond = (ms == BOND) & (es >= params.e_bond)
+        # Check the 4 internal edges in local frame:
+        # e0: (s, cw), e1: (s, ccw), e2: (cw, diag), e3: (ccw, diag)
+        # Edge (cw, diag): cw->diag has dir ccw_dir (same as s->ccw), diag->cw has dir (s & 3)
+        cw_diag_bit_cw = ccw_self_bit
+        cw_diag_bit_diag = ccw_nbr_bit
+        # Edge (ccw, diag): ccw->diag has dir cw_dir, diag->ccw has dir (s+3)&3
+        ccw_diag_bit_ccw = cw_self_bit
+        ccw_diag_bit_diag = cw_nbr_bit
+
+        val_s = POPCOUNT4[bs] < V_MAX[ms]
+        val_cw = POPCOUNT4[bcw] < V_MAX[mcw]
+        val_ccw = POPCOUNT4[bccw] < V_MAX[mccw]
+        val_diag = POPCOUNT4[bdiag] < V_MAX[mdiag]
+
+        # Prefer bonding two other cells (cw-diag or ccw-diag) so ligase can stitch templates,
+        # or self-cw / self-ccw if needed.
+        can_cd = act_bond & (mcw >= 2) & (mdiag >= 2) & ((bcw & cw_diag_bit_cw) == 0) & val_cw & val_diag
+        can_kd = act_bond & (~can_cd) & (mccw >= 2) & (mdiag >= 2) & ((bccw & ccw_diag_bit_ccw) == 0) & val_ccw & val_diag
+        can_sc = act_bond & (~can_cd) & (~can_kd) & (mcw >= 2) & (~bonded_cw) & val_s & val_cw
+        can_sk = act_bond & (~can_cd) & (~can_kd) & (~can_sc) & (mccw >= 2) & (~bonded_ccw) & val_s & val_ccw
+
+        fire_bond = can_cd | can_kd | can_sc | can_sk
+        es = np.where(fire_bond, es - np.uint8(params.e_bond), es)
+        bcw = np.where(can_cd, bcw | cw_diag_bit_cw, bcw)
+        bdiag = np.where(can_cd, bdiag | cw_diag_bit_diag, bdiag)
+        bccw = np.where(can_kd, bccw | ccw_diag_bit_ccw, bccw)
+        bdiag = np.where(can_kd, bdiag | ccw_diag_bit_diag, bdiag)
+        bs = np.where(can_sc, bs | cw_self_bit, bs)
+        bcw = np.where(can_sc, bcw | cw_nbr_bit, bcw)
+        bs = np.where(can_sk, bs | ccw_self_bit, bs)
+        bccw = np.where(can_sk, bccw | ccw_nbr_bit, bccw)
+
+        # --- CLEAVE (9): break a covalent bond in block, returning partial energy ---
+        act_cleave = (ms == CLEAVE) & (es >= params.e_cleave)
+        # Prefer foreign edges (cw-diag, ccw-diag); cleave own edge only if flag == 2
+        has_cd = (bcw & cw_diag_bit_cw) != 0
+        has_kd = (bccw & ccw_diag_bit_ccw) != 0
+        has_sc = (bs & cw_self_bit) != 0
+        has_sk = (bs & ccw_self_bit) != 0
+        allow_own = s_flag == 2
+
+        cl_cd = act_cleave & has_cd
+        cl_kd = act_cleave & (~cl_cd) & has_kd
+        cl_sc = act_cleave & (~cl_cd) & (~cl_kd) & allow_own & has_sc
+        cl_sk = act_cleave & (~cl_cd) & (~cl_kd) & (~cl_sc) & allow_own & has_sk
+        fire_cleave = cl_cd | cl_kd | cl_sc | cl_sk
+
+        es_after_cl = np.minimum(
+            E_MAX,
+            es.astype(np.int16) - params.e_cleave + params.e_cleave_ret,
+        ).astype(np.uint8)
+        es = np.where(fire_cleave, es_after_cl, es)
+        bcw = np.where(cl_cd, bcw & (~cw_diag_bit_cw), bcw)
+        bdiag = np.where(cl_cd, bdiag & (~cw_diag_bit_diag), bdiag)
+        bccw = np.where(cl_kd, bccw & (~ccw_diag_bit_ccw), bccw)
+        bdiag = np.where(cl_kd, bdiag & (~ccw_diag_bit_diag), bdiag)
+        bs = np.where(cl_sc, bs & (~cw_self_bit), bs)
+        bcw = np.where(cl_sc, bcw & (~cw_nbr_bit), bcw)
+        bs = np.where(cl_sk, bs & (~ccw_self_bit), bs)
+        bccw = np.where(cl_sk, bccw & (~ccw_nbr_bit), bccw)
+
+        # --- PUMP_M (10): actively swap two unbonded cells in block (bypassing MEMB) ---
+        act_pm = (ms == PUMP_M) & (es >= params.e_pump_m)
+        # Candidate pairs among non-self unbonded cells: (cw, diag) or (ccw, diag)
+        pm_cd = act_pm & (bcw == 0) & (bdiag == 0) & (mcw != mdiag) & ((mcw == RAW_NUTRIENT) | (mdiag == RAW_NUTRIENT))
+        pm_kd = act_pm & (~pm_cd) & (bccw == 0) & (bdiag == 0) & (mccw != mdiag) & ((mccw == RAW_NUTRIENT) | (mdiag == RAW_NUTRIENT))
+        pm_any_cd = act_pm & (~pm_cd) & (~pm_kd) & (bcw == 0) & (bdiag == 0) & (mcw != mdiag)
+        do_pm_cd = pm_cd | pm_any_cd
+        do_pm_kd = pm_kd
+
+        es = np.where(do_pm_cd | do_pm_kd, es - np.uint8(params.e_pump_m), es)
+        # Swap (cw, diag)
+        mcw_n = np.where(do_pm_cd, mdiag, mcw)
+        mdiag_n = np.where(do_pm_cd, mcw, mdiag)
+        ecw_n = np.where(do_pm_cd, ediag, ecw)
+        ediag_n = np.where(do_pm_cd, ecw, ediag)
+        mecw_n = np.where(do_pm_cd, mediag, mecw)
+        mediag_n = np.where(do_pm_cd, mecw, mediag)
+        mcw, mdiag, ecw, ediag, mecw, mediag = mcw_n, mdiag_n, ecw_n, ediag_n, mecw_n, mediag_n
+        # Swap (ccw, diag)
+        mccw_n = np.where(do_pm_kd, mdiag, mccw)
+        mdiag_n = np.where(do_pm_kd, mccw, mdiag)
+        eccw_n = np.where(do_pm_kd, ediag, eccw)
+        ediag_n = np.where(do_pm_kd, eccw, ediag)
+        meccw_n = np.where(do_pm_kd, mediag, meccw)
+        mediag_n = np.where(do_pm_kd, meccw, mediag)
+        mccw, mdiag, eccw, ediag, meccw, mediag = mccw_n, mdiag_n, eccw_n, ediag_n, meccw_n, mediag_n
+
+        # --- PUMP_E (11): actively pump 2 energy to neighbor along dir (even unbonded) ---
+        act_pe = (ms == PUMP_E) & (es >= (params.e_pump_e + 2))
+        pe_cw = act_pe & (pref_cw | (~pref_ccw)) & (ecw <= E_MAX - 2)
+        pe_ccw = act_pe & (~pe_cw) & (eccw <= E_MAX - 2)
+        es = np.where(pe_cw | pe_ccw, es - np.uint8(params.e_pump_e + 2), es)
+        ecw = np.where(pe_cw, ecw + np.uint8(2), ecw)
+        eccw = np.where(pe_ccw, eccw + np.uint8(2), eccw)
+
+        # --- IF_EQ (12): chemical comparator ---
+        act_ifeq = (ms == IF_EQ) & (es >= (params.e_ctrl + 1)) & (bonded_cw | bonded_ccw)
+        eq_match = (
+            ((mcw > 0) & (mcw == mccw))
+            | ((mcw > 0) & (mcw == mdiag))
+            | ((mccw > 0) & (mccw == mdiag))
+        )
+        ifeq_flag = np.where(eq_match, np.uint8(4), np.uint8(8))  # flag=1 vs flag=2
+        ifeq_cw = act_ifeq & pick_cw & (ecw < E_MAX)
+        ifeq_ccw = act_ifeq & pick_ccw & (eccw < E_MAX)
+        es = np.where(ifeq_cw | ifeq_ccw, es - np.uint8(params.e_ctrl + 1), es)
+        mes = np.where(act_ifeq & (~eq_match), (((s_dir + np.uint8(1)) & np.uint8(3)) | (s_flag << np.uint8(2))), mes)
+        ecw = np.where(ifeq_cw, ecw + np.uint8(1), ecw)
+        mecw = np.where(ifeq_cw, cw_dir | ifeq_flag, mecw)
+        eccw = np.where(ifeq_ccw, eccw + np.uint8(1), eccw)
+        meccw = np.where(ifeq_ccw, ccw_dir | ifeq_flag, meccw)
+
+        # --- SPLIT_E (13): fork energy to both bonded neighbors ---
+        act_split = (
+            (ms == SPLIT_E)
+            & (es >= (params.e_ctrl + 2))
+            & bonded_cw
+            & bonded_ccw
+            & (ecw < E_MAX)
+            & (eccw < E_MAX)
+        )
+        rem = np.where(act_split, es - np.uint8(params.e_ctrl), np.uint8(0))
+        half = np.minimum(np.uint8(2), (rem >> np.uint8(1)).astype(np.uint8))
+        tx1 = np.minimum(half, (E_MAX - ecw).astype(np.uint8))
+        tx2 = np.minimum(half, (E_MAX - eccw).astype(np.uint8))
+        es = np.where(act_split, es - np.uint8(params.e_ctrl) - tx1 - tx2, es)
+        ecw = np.where(act_split, ecw + tx1, ecw)
+        mecw = np.where(act_split, cw_dir | np.uint8(4), mecw)
+        eccw = np.where(act_split, eccw + tx2, eccw)
+        meccw = np.where(act_split, ccw_dir | np.uint8(4), meccw)
+
+        # --- TURN (14): rotate dir +1 and forward 1 energy ---
+        act_turn = (ms == TURN) & (es >= 2) & (bonded_cw | bonded_ccw)
+        new_dir = (s_dir + np.uint8(1)) & np.uint8(3)
+        turn_cw = act_turn & bonded_cw & ((new_dir == cw_dir) | (~bonded_ccw)) & (ecw < E_MAX)
+        turn_ccw = act_turn & (~turn_cw) & bonded_ccw & (eccw < E_MAX)
+        mes = np.where(act_turn, new_dir | (s_flag << np.uint8(2)), mes)
+        es = np.where(turn_cw | turn_ccw, es - np.uint8(1), es)
+        ecw = np.where(turn_cw, ecw + np.uint8(1), ecw)
+        mecw = np.where(turn_cw, cw_dir | np.uint8(4), mecw)
+        eccw = np.where(turn_ccw, eccw + np.uint8(1), eccw)
+        meccw = np.where(turn_ccw, ccw_dir | np.uint8(4), meccw)
+
+        # --- GATE (15): allosteric substrate valve (conducts only if RAW_NUTRIENT in block) ---
+        has_nut_block = (mcw == RAW_NUTRIENT) | (mccw == RAW_NUTRIENT) | (mdiag == RAW_NUTRIENT)
+        act_gate = (ms == GATE) & (es >= 2) & has_nut_block & (bonded_cw | bonded_ccw)
+        gate_amt = np.minimum(np.uint8(2), np.where(es >= 2, es - np.uint8(1), np.uint8(0)))
+        gate_cw = act_gate & pick_cw & (ecw < E_MAX)
+        gate_ccw = act_gate & pick_ccw & (eccw < E_MAX)
+        gtx_cw = np.minimum(gate_amt, (E_MAX - ecw).astype(np.uint8))
+        gtx_ccw = np.minimum(gate_amt, (E_MAX - eccw).astype(np.uint8))
+        es = np.where(gate_cw, es - gtx_cw, es)
+        ecw = np.where(gate_cw, ecw + gtx_cw, ecw)
+        mecw = np.where(gate_cw, cw_dir | np.uint8(4), mecw)
+        es = np.where(gate_ccw, es - gtx_ccw, es)
+        eccw = np.where(gate_ccw, eccw + gtx_ccw, eccw)
+        meccw = np.where(gate_ccw, ccw_dir | np.uint8(4), meccw)
+
+        # Scatter updated 4 slots back
+        _scatter_slot(m, s, ms)
+        _scatter_slot(bo, s, bs)
+        _scatter_slot(en, s, es)
+        _scatter_slot(me, s, mes)
+
+        _scatter_slot(m, cw, mcw)
+        _scatter_slot(bo, cw, bcw)
+        _scatter_slot(en, cw, ecw)
+        _scatter_slot(me, cw, mecw)
+
+        _scatter_slot(m, ccw, mccw)
+        _scatter_slot(bo, ccw, bccw)
+        _scatter_slot(en, ccw, eccw)
+        _scatter_slot(me, ccw, meccw)
+
+        _scatter_slot(m, diag, mdiag)
+        _scatter_slot(bo, diag, bdiag)
+        _scatter_slot(en, diag, ediag)
+        _scatter_slot(me, diag, mediag)
+
+    # ------------------------------------------------------------------
+    # Sub-phase 3: Thermal Bond Breaking & Unbonded Monomer Decay
+    # ------------------------------------------------------------------
+    if params.temperature > 0.0:
+        for k in range(4):
+            u_slot = (rot + k) & 3
+            v_slot = (u_slot + 1) & 3
+            u_bit = (np.uint8(1) << ((u_slot + 1) & 3)).astype(np.uint8)
+            v_bit = (np.uint8(1) << ((u_slot + 3) & 3)).astype(np.uint8)
+
+            mu = _gather_slot(m, u_slot)
+            mv = _gather_slot(m, v_slot)
+            bu = _gather_slot(bo, u_slot)
+            bv = _gather_slot(bo, v_slot)
+
+            u_brk = rng.next_f32()
+            is_bonded = (bu & u_bit) != 0
+            stab = np.where(
+                (mu == ANCHOR) | (mv == ANCHOR) | ((mu == MEMB) & (mv == MEMB)),
+                np.float32(0.5),
+                np.float32(1.0),
+            )
+            do_brk = is_bonded & (u_brk < (p_break_base * stab))
+            bu = np.where(do_brk, bu & (~u_bit), bu)
+            bv = np.where(do_brk, bv & (~v_bit), bv)
+            _scatter_slot(bo, u_slot, bu)
+            _scatter_slot(bo, v_slot, bv)
+
+        for k in range(4):
+            s = (rot + k) & 3
+            ms = _gather_slot(m, s)
+            bs = _gather_slot(bo, s)
+            mes = _gather_slot(me, s)
+
+            u_dec = rng.next_f32()
+            p_dec = p_decay_base * DECAY_MULT[ms]
+            do_dec = (ms >= 2) & (bs == 0) & (u_dec < p_dec)
+            ms = np.where(do_dec, np.uint8(RAW_NUTRIENT), ms)
+            mes = np.where(do_dec, np.uint8(0), mes)
+            _scatter_slot(m, s, ms)
+            _scatter_slot(me, s, mes)
+
+    # ------------------------------------------------------------------
+    # Sub-phase 4: Passive Diffusion & Affinity Bias (Unbonded Swaps)
+    # ------------------------------------------------------------------
+    axis = (rng.next_u32() & np.uint32(1)).astype(np.int64)  # 0: horizontal, 1: vertical
+    has_bonded_memb = np.any((m == MEMB) & (bo != 0), axis=0)
+    p_diff_eff = np.where(
+        has_bonded_memb,
+        np.float32(params.p_diff * params.memb_barrier),
+        np.float32(params.p_diff),
+    )
+
+    # Bonded polymer weight at each slot (for affinity_bias)
+    # ANCHOR counts 2x, other bonded monomers count 1x
+    poly_w = np.where(bo != 0, np.where(m == ANCHOR, np.uint8(2), np.uint8(1)), np.uint8(0))
+    aff_suppress = np.float32(1.0 - 0.8 * params.affinity_bias)
+
+    # Two non-overlapping edges per axis:
+    # axis==0: (0, 1) and (3, 2)
+    # axis==1: (0, 3) and (1, 2)
+    pair_defs = (
+        (np.zeros_like(axis), np.where(axis == 0, 1, 3)),
+        (np.where(axis == 0, 3, 1), np.full_like(axis, 2)),
+    )
+    for u_slot, v_slot in pair_defs:
+        u_sw = rng.next_f32()
+        mu = _gather_slot(m, u_slot)
+        mv = _gather_slot(m, v_slot)
+        bu = _gather_slot(bo, u_slot)
+        bv = _gather_slot(bo, v_slot)
+        eu = _gather_slot(en, u_slot)
+        ev = _gather_slot(en, v_slot)
+        meu = _gather_slot(me, u_slot)
+        mev = _gather_slot(me, v_slot)
+
+        eligible = (bu == 0) & (bv == 0) & (mu != mv)
+
+        # Neighboring polymer weight for u and v (their other orthogonal neighbor in the block)
+        # In the 2x2 block, the other orthogonal neighbor of u is (v_slot ^ 2) -> wait:
+        # For (0,1): other nbr of 0 is 3, other nbr of 1 is 2.
+        # For (3,2): other nbr of 3 is 0, other nbr of 2 is 1.
+        # For (0,3): other nbr of 0 is 1, other nbr of 3 is 2.
+        # For (1,2): other nbr of 1 is 0, other nbr of 2 is 3.
+        # In ALL 4 cases, other orthogonal neighbor of u is (v_slot + 2) & 3? Let's check:
+        # (0,1): (1+2)&3 = 3 (yes! nbr of 0); (0+2)&3 = 2 (yes! nbr of 1).
+        # (3,2): (2+2)&3 = 0 (yes! nbr of 3); (3+2)&3 = 1 (yes! nbr of 2).
+        # (0,3): (3+2)&3 = 1 (yes! nbr of 0); (0+2)&3 = 2 (yes! nbr of 3).
+        # (1,2): (2+2)&3 = 0 (yes! nbr of 1); (1+2)&3 = 3 (yes! nbr of 2).
+        u_other = (v_slot + 2) & 3
+        v_other = (u_slot + 2) & 3
+        wu = _gather_slot(poly_w, u_other)
+        wv = _gather_slot(poly_w, v_other)
+
+        # Suppress moving a free particle away from higher polymer weight into vacuum
+        moving_away = (
+            ((mu > 0) & (mv == 0) & (wu > wv))
+            | ((mv > 0) & (mu == 0) & (wv > wu))
+        )
+        p_sw = np.where(moving_away, p_diff_eff * aff_suppress, p_diff_eff)
+        do_sw = eligible & (u_sw < p_sw)
+
+        _scatter_slot(m, u_slot, np.where(do_sw, mv, mu))
+        _scatter_slot(m, v_slot, np.where(do_sw, mu, mv))
+        _scatter_slot(en, u_slot, np.where(do_sw, ev, eu))
+        _scatter_slot(en, v_slot, np.where(do_sw, eu, ev))
+        _scatter_slot(me, u_slot, np.where(do_sw, mev, meu))
+        _scatter_slot(me, v_slot, np.where(do_sw, meu, mev))
+
+    # Write back to (B, H, W)
+    state.matter = _unpack_blocks(m, oy, ox)
+    state.bonds = _unpack_blocks(bo, oy, ox)
+    state.energy = _unpack_blocks(en, oy, ox)
+    state.meta = _unpack_blocks(me, oy, ox)
+    state.step += 1
+    return state

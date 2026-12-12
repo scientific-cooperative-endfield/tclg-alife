@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.npz
+*.pt
+*.jsonl
+*.png
+*.mp4
+checkpoints/
+runs/
