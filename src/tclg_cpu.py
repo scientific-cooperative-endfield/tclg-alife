@@ -67,6 +67,9 @@ class PhysicsParams:
     p_diff: float = 0.5
     p_poly_move_scale: float = 8.0
     memb_barrier: float = 0.05
+    memb_decay_factor: float = 0.5
+    day_period: int = 0
+    light_width_frac: float = 0.50
     affinity_bias: float = 0.4
     e_synth: int = 4
     e_bond: int = 3
@@ -112,6 +115,14 @@ def make_hydrothermal_field(height: int, width: int) -> np.ndarray:
     band = np.maximum(0.0, np.cos(gy)) ** 2
     mod = 0.7 + 0.3 * np.cos(gx)
     field = np.clip(band * mod, 0.0, 1.0).astype(np.float32)
+    return field
+
+
+def make_photic_band_field(height: int, width: int, light_width_frac: float = 0.50) -> np.ndarray:
+    """Create a crisp photic band of width light_width_frac * height (E=1.0) + dark ocean (E=0.0)."""
+    lit_h = max(2, min(height, int(round(height * light_width_frac))))
+    field = np.zeros((height, width), dtype=np.float32)
+    field[:lit_h, :] = 1.0
     return field
 
 
@@ -182,8 +193,8 @@ def init_lattice(
         e_field = make_hydrothermal_field(height, width)
     else:
         e_field = np.asarray(e_field, dtype=np.float32)
-        if e_field.shape != (height, width):
-            raise ValueError(f"e_field shape must be {(height, width)}")
+        if e_field.shape not in ((height, width), (batch, height, width)):
+            raise ValueError(f"e_field shape must be {(height, width)} or {(batch, height, width)}")
 
     return LatticeState(
         matter=matter,
@@ -258,7 +269,10 @@ def step_lattice(
     bo = _pack_blocks(state.bonds, oy, ox)
     en = _pack_blocks(state.energy, oy, ox)
     me = _pack_blocks(state.meta, oy, ox)
-    ef = np.broadcast_to(_pack_field_blocks(state.e_field, oy, ox), (4, b_size, bh, bw))
+    if state.e_field.ndim == 2:
+        ef = np.broadcast_to(_pack_field_blocks(state.e_field, oy, ox), (4, b_size, bh, bw))
+    else:
+        ef = _pack_blocks(state.e_field, oy, ox)
 
     rng = _BlockPRNG(seed=seed, batch=b_size, bh=bh, bw=bw, step=t)
     rot = (rng.next_u32() & np.uint32(3)).astype(np.int64)
@@ -267,10 +281,13 @@ def step_lattice(
     p_break_base = np.float32(min(1.0, params.temperature))
     p_decay_base = np.float32(min(1.0, 0.5 * params.temperature))
     p_copy_err = np.float32(min(0.25, 0.5 * params.temperature))
-    inflow = np.float32(params.energy_inflow)
+    is_day = (params.day_period == 0) or ((t % params.day_period) < (params.day_period // 2))
+    inflow = np.float32(params.energy_inflow if is_day else 0.0)
     bg_ratio = np.float32(params.bg_inflow_ratio)
     p_diss = np.float32(params.p_diss)
     p_abiotic = np.float32(params.p_abiotic)
+    memb_bar = np.float32(params.memb_barrier)
+    memb_dec_fac = np.float32(params.memb_decay_factor)
 
     # ------------------------------------------------------------------
     # Sub-phase 1: Energy Harvesting, Passive Dissipation & Abiotic Seeding
@@ -287,7 +304,7 @@ def step_lattice(
         u_abio = rng.next_f32()
         r_abio_type = rng.next_u32()
 
-        if params.energy_inflow > 0.0:
+        if inflow > 0.0:
             is_harv = ms == HARV
             is_other_matter = (ms >= RAW_NUTRIENT) & (~is_harv)
 
@@ -358,6 +375,7 @@ def step_lattice(
         u_err = rng.next_f32()
         r_err_type = rng.next_u32()
         r_tmpl_pick = rng.next_u32()
+        u_armor = rng.next_f32()
 
         s_dir = mes & np.uint8(3)
         s_flag = (mes >> np.uint8(2)) & np.uint8(3)
@@ -506,19 +524,24 @@ def step_lattice(
         bs = np.where(can_sk, bs | ccw_self_bit, bs)
         bccw = np.where(can_sk, bccw | ccw_nbr_bit, bccw)
 
-        # --- CLEAVE (9): break a covalent bond in block, returning partial energy ---
+        # --- CLEAVE (9): Mode A (bond cleavage, MEMB-armored), Mode B (catabolic lysis),
+        #     and bonded energy push when idle ---
         act_cleave = (ms == CLEAVE) & (es >= params.e_cleave)
-        # Prefer foreign edges (cw-diag, ccw-diag); cleave own edge only if flag == 2
         has_cd = (bcw & cw_diag_bit_cw) != 0
         has_kd = (bccw & ccw_diag_bit_ccw) != 0
         has_sc = (bs & cw_self_bit) != 0
         has_sk = (bs & ccw_self_bit) != 0
         allow_own = s_flag == 2
 
-        cl_cd = act_cleave & has_cd
-        cl_kd = act_cleave & (~cl_cd) & has_kd
-        cl_sc = act_cleave & (~cl_cd) & (~cl_kd) & allow_own & has_sc
-        cl_sk = act_cleave & (~cl_cd) & (~cl_kd) & (~cl_sc) & allow_own & has_sk
+        arm_cd = (~((mcw == MEMB) | (mdiag == MEMB))) | (u_armor < memb_bar)
+        arm_kd = (~((mccw == MEMB) | (mdiag == MEMB))) | (u_armor < memb_bar)
+        arm_sc = (~((ms == MEMB) | (mcw == MEMB))) | (u_armor < memb_bar)
+        arm_sk = (~((ms == MEMB) | (mccw == MEMB))) | (u_armor < memb_bar)
+
+        cl_cd = act_cleave & has_cd & arm_cd
+        cl_kd = act_cleave & (~cl_cd) & has_kd & arm_kd
+        cl_sc = act_cleave & (~cl_cd) & (~cl_kd) & allow_own & has_sc & arm_sc
+        cl_sk = act_cleave & (~cl_cd) & (~cl_kd) & (~cl_sc) & allow_own & has_sk & arm_sk
         fire_cleave = cl_cd | cl_kd | cl_sc | cl_sk
 
         es_after_cl = np.minimum(
@@ -534,6 +557,27 @@ def step_lattice(
         bcw = np.where(cl_sc, bcw & (~cw_nbr_bit), bcw)
         bs = np.where(cl_sk, bs & (~ccw_self_bit), bs)
         bccw = np.where(cl_sk, bccw & (~ccw_nbr_bit), bccw)
+
+        # Mode B: Catabolic lysis of unbonded orthogonal monomer (requires bonds[self] != 0)
+        act_lysis = (ms == CLEAVE) & (~fire_cleave) & (bs != 0)
+        lys_cw = act_lysis & (mcw >= 2) & (bcw == 0) & ((mcw != MEMB) | (u_armor < memb_bar))
+        lys_ccw = act_lysis & (~lys_cw) & (mccw >= 2) & (bccw == 0) & ((mccw != MEMB) | (u_armor < memb_bar))
+        fire_lysis = lys_cw | lys_ccw
+        es = np.where(fire_lysis, np.minimum(E_MAX, es.astype(np.int16) + 2).astype(np.uint8), es)
+        mcw = np.where(lys_cw, np.uint8(RAW_NUTRIENT), mcw)
+        mecw = np.where(lys_cw, np.uint8(0), mecw)
+        mccw = np.where(lys_ccw, np.uint8(RAW_NUTRIENT), mccw)
+        meccw = np.where(lys_ccw, np.uint8(0), meccw)
+
+        # Heterotrophic energy push to bonded neighbor when idle and energy >= 3
+        act_cl_push = (ms == CLEAVE) & (~fire_cleave) & (~fire_lysis) & (es >= 3) & (bonded_cw | bonded_ccw)
+        clp_cw = act_cl_push & pick_cw & (ecw < E_MAX)
+        clp_ccw = act_cl_push & pick_ccw & (eccw < E_MAX)
+        es = np.where(clp_cw | clp_ccw, es - np.uint8(1), es)
+        ecw = np.where(clp_cw, ecw + np.uint8(1), ecw)
+        mecw = np.where(clp_cw, (cw_dir | np.uint8(4)), mecw)
+        eccw = np.where(clp_ccw, eccw + np.uint8(1), eccw)
+        meccw = np.where(clp_ccw, (ccw_dir | np.uint8(4)), meccw)
 
         # --- PUMP_M (10): actively swap two unbonded cells in block (bypassing MEMB) ---
         act_pm = (ms == PUMP_M) & (es >= params.e_pump_m)
@@ -673,7 +717,7 @@ def step_lattice(
             is_bonded = (bu & u_bit) != 0
             stab = np.where(
                 (mu == MEMB) & (mv == MEMB),
-                np.float32(0.5),
+                memb_dec_fac,
                 np.float32(1.0),
             )
             do_brk = is_bonded & (u_brk < (p_break_base * stab))
@@ -689,7 +733,8 @@ def step_lattice(
             mes = _gather_slot(me, s)
 
             u_dec = rng.next_f32()
-            p_dec = p_decay_base * DECAY_MULT[ms]
+            dec_mult = np.where(ms == MEMB, memb_dec_fac, DECAY_MULT[ms])
+            p_dec = p_decay_base * dec_mult
             do_dec = (ms >= 2) & (bs == 0) & (u_dec < p_dec)
             ms = np.where(do_dec, np.uint8(RAW_NUTRIENT), ms)
             mes = np.where(do_dec, np.uint8(0), mes)

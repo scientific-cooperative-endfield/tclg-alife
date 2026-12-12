@@ -18,9 +18,11 @@ from src.tclg_cpu import (
     BOND_N,
     BOND_S,
     BOND_W,
+    CLEAVE,
     HARV,
     RAW_NUTRIENT,
     SYNTH,
+    WIRE,
     LatticeState,
     PhysicsParams,
     step_lattice,
@@ -138,7 +140,66 @@ def main() -> None:
     assert pos_peak_syn > 1, f"Positive 3-mer failed to replicate SYNTH: {pos_peak_syn}"
     assert pos_peak_fertile >= 3, f"Positive 3-mer failed to produce >=3 fertile clusters: {pos_peak_fertile}"
     assert neg_peak_syn <= 1, f"Negative gas control replicated SYNTH (cheating/leakage!): {neg_peak_syn}"
-    print("VIABILITY v1.1 PASSED: 3-mer replicates fertile daughters; unbonded gas strictly cannot!")
+    print("VIABILITY v1.1/v1.2 AUTOTROPH PASSED!")
+
+    # --- 3. Dark Heterotroph (Predator) Control: CLEAVE—SYNTH—BOND in 100% DARKNESS ---
+    print("\n=== Dark Predator Viability Test (energy_inflow=0.0, zero HARV, zero sunlight) ===")
+    d_batch, dh, dw = 4, 24, 24
+    d_rng = np.random.default_rng(10101)
+    dm = np.zeros((d_batch, dh, dw), dtype=np.uint8)
+    db = np.zeros((d_batch, dh, dw), dtype=np.uint8)
+    de = np.zeros((d_batch, dh, dw), dtype=np.uint8)
+    dme = np.zeros((d_batch, dh, dw), dtype=np.uint8)
+
+    # Populate pitch-black lattice with 45% inert prey (WIRE) and 15% RAW_NUTRIENT (zero HARV!)
+    u = d_rng.random((d_batch, dh, dw))
+    dm[u < 0.45] = WIRE
+    dm[(u >= 0.45) & (u < 0.60)] = RAW_NUTRIENT
+
+    # Place 3-mer predator CLEAVE—SYNTH—BOND with initial energy=4
+    py, px = 12, 11
+    for b in range(d_batch):
+        dm[b, py, px] = CLEAVE
+        dm[b, py, px + 1] = SYNTH
+        dm[b, py, px + 2] = BOND
+        db[b, py, px] = BOND_E
+        db[b, py, px + 1] = BOND_W | BOND_E
+        db[b, py, px + 2] = BOND_W
+        de[b, py, px : px + 3] = 4
+
+    d_state = LatticeState(dm, db, de, dme, np.zeros((dh, dw), dtype=np.float32), 0)
+    d_params = PhysicsParams(
+        temperature=0.002,
+        energy_inflow=0.0,   # 100% DARKNESS!
+        bg_inflow_ratio=0.0,
+        p_diss=0.02,
+        p_abiotic=0.0,
+        affinity_bias=0.6,
+    )
+    init_prey = [int(np.sum(d_state.matter[b] == WIRE)) for b in range(d_batch)]
+    peak_pred = 3
+    peak_pred_syn = 1
+    peak_pred_clv = 1
+    for t in range(1, 601):
+        step_lattice(d_state, d_params, seed=9090)
+        if t % 150 == 0:
+            preds = [int(np.sum((d_state.matter[b] == CLEAVE) | (d_state.matter[b] == SYNTH) | (d_state.matter[b] == BOND))) for b in range(d_batch)]
+            syns = [int(np.sum(d_state.matter[b] == SYNTH)) for b in range(d_batch)]
+            clvs = [int(np.sum(d_state.matter[b] == CLEAVE)) for b in range(d_batch)]
+            preys = [int(np.sum(d_state.matter[b] == WIRE)) for b in range(d_batch)]
+            esum = [int(np.sum(d_state.energy[b])) for b in range(d_batch)]
+            peak_pred = max(peak_pred, max(preds))
+            peak_pred_syn = max(peak_pred_syn, max(syns))
+            peak_pred_clv = max(peak_pred_clv, max(clvs))
+            print(
+                f"  dark step={t:3d}: max_pred(C+S+B)={max(preds):2d} (C={max(clvs)}, S={max(syns)}) | "
+                f"prey_eaten={max(ip - pr for ip, pr in zip(init_prey, preys)):3d} | max_E={max(esum):3d}"
+            )
+
+    eaten = max(ip - int(np.sum(d_state.matter[b] == WIRE)) for b, ip in enumerate(init_prey))
+    assert eaten >= 20, f"Dark predator failed to digest prey: eaten={eaten}"
+    assert peak_pred >= 6, f"Dark predator failed to grow predator monomers in darkness: {peak_pred}"
+    print(f"DARK PREDATOR VIABILITY PASSED: digested {eaten} prey monomers and grew predator cells 3 -> {peak_pred} in 100% darkness!")
 
 
 if __name__ == "__main__":

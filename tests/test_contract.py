@@ -205,11 +205,12 @@ def test_no_cheating_static_audit() -> None:
 
 
 def _lyapunov_phi(state: LatticeState) -> np.ndarray:
-    """Compute per-world thermodynamic potential Phi = sum(energy) + 2 * N_bonds."""
+    """Compute per-world thermodynamic potential Phi = sum(energy) + 2*N_bonds + 3*N_monomers."""
     total_e = np.sum(state.energy, axis=(1, 2), dtype=np.int64)
     # Each undirected bond sets 2 bits across the lattice, so popcount sum == 2 * N_bonds
     pop = np.unpackbits(state.bonds, axis=-1).reshape(state.bonds.shape[0], -1).sum(axis=1, dtype=np.int64)
-    return total_e + pop
+    n_mon = np.sum(state.matter >= 2, axis=(1, 2), dtype=np.int64)
+    return total_e + pop + 3 * n_mon
 
 
 def test_lyapunov_non_increasing_all_14_monomers() -> None:
