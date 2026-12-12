@@ -65,6 +65,7 @@ class PhysicsParams:
     p_diss: float = 0.04
     p_abiotic: float = 0.002
     p_diff: float = 0.5
+    p_poly_move_scale: float = 8.0
     memb_barrier: float = 0.05
     affinity_bias: float = 0.4
     e_synth: int = 4
@@ -380,7 +381,8 @@ def step_lattice(
         eccw = np.where(harv_ccw, eccw + np.uint8(1), eccw)
         meccw = np.where(harv_ccw, (ccw_dir | np.uint8(4)), meccw)
 
-        # Collisional transfer from high-energy HARV when not bonded inside block (blocked by bonded MEMB)
+        # Collisional transfer from high-energy HARV when not bonded inside block (blocked by bonded MEMB).
+        # Capped at e_nbr < 3 so unbonded gas can ignite BOND (3) but cannot sustain SYNTH (4).
         block_has_memb = (
             ((ms == MEMB) & (bs != 0))
             | ((mcw == MEMB) & (bcw != 0))
@@ -388,8 +390,8 @@ def step_lattice(
             | ((mdiag == MEMB) & (bdiag != 0))
         )
         harv_coll = (ms == HARV) & (~(bonded_cw | bonded_ccw)) & (~block_has_memb) & (es >= 4)
-        hcoll_cw = harv_coll & (mcw >= RAW_NUTRIENT) & (ecw + np.uint8(1) < es) & (ecw < E_MAX)
-        hcoll_ccw = harv_coll & (~hcoll_cw) & (mccw >= RAW_NUTRIENT) & (eccw + np.uint8(1) < es) & (eccw < E_MAX)
+        hcoll_cw = harv_coll & (mcw >= RAW_NUTRIENT) & (ecw < 3)
+        hcoll_ccw = harv_coll & (~hcoll_cw) & (mccw >= RAW_NUTRIENT) & (eccw < 3)
         es = np.where(hcoll_cw | hcoll_ccw, es - np.uint8(1), es)
         ecw = np.where(hcoll_cw, ecw + np.uint8(1), ecw)
         eccw = np.where(hcoll_ccw, eccw + np.uint8(1), eccw)
@@ -740,6 +742,72 @@ def step_lattice(
         _scatter_slot(en, v_slot, np.where(do_sw, eu, ev))
         _scatter_slot(me, u_slot, np.where(do_sw, mev, meu))
         _scatter_slot(me, v_slot, np.where(do_sw, meu, mev))
+
+    # ------------------------------------------------------------------
+    # Sub-phase 4b: Polymer Thermal Mobility (Degree-1 Pivot & Degree-2 Kink Flip)
+    # ------------------------------------------------------------------
+    p_poly_base = np.float32(min(0.5, params.p_poly_move_scale * params.temperature))
+    if p_poly_base > 0.0:
+        moved = np.zeros((b_size, bh, bw), dtype=bool)
+        memb_mult = np.float32(params.memb_barrier)
+        for k in range(4):
+            u_slot = (rot + k) & 3
+            cw_slot = (u_slot + 1) & 3
+            v_slot = (u_slot + 2) & 3
+            ccw_slot = (u_slot + 3) & 3
+
+            cw_self_bit = (np.uint8(1) << ((u_slot + 1) & 3)).astype(np.uint8)
+            cw_nbr_bit = (np.uint8(1) << ((u_slot + 3) & 3)).astype(np.uint8)
+            ccw_self_bit = (np.uint8(1) << ((u_slot + 2) & 3)).astype(np.uint8)
+            ccw_nbr_bit = (np.uint8(1) << (u_slot & 3)).astype(np.uint8)
+            cw_diag_bit_cw = ccw_self_bit
+            cw_diag_bit_diag = ccw_nbr_bit
+            ccw_diag_bit_ccw = cw_self_bit
+            ccw_diag_bit_diag = cw_nbr_bit
+
+            u_pm = rng.next_f32()
+            mu = _gather_slot(m, u_slot)
+            bu = _gather_slot(bo, u_slot)
+            eu = _gather_slot(en, u_slot)
+            meu = _gather_slot(me, u_slot)
+
+            mv = _gather_slot(m, v_slot)
+            bv = _gather_slot(bo, v_slot)
+            ev = _gather_slot(en, v_slot)
+            mev = _gather_slot(me, v_slot)
+
+            bcw = _gather_slot(bo, cw_slot)
+            bccw = _gather_slot(bo, ccw_slot)
+
+            is_piv_cw = bu == cw_self_bit
+            is_piv_ccw = bu == ccw_self_bit
+            is_kink = bu == (cw_self_bit | ccw_self_bit)
+            p_pm = np.where((mu == MEMB) | (mu == ANCHOR), p_poly_base * memb_mult, p_poly_base)
+            do_move = (~moved) & (mv == VACUUM) & (is_piv_cw | is_piv_ccw | is_kink) & (u_pm < p_pm)
+
+            do_piv_cw = do_move & is_piv_cw
+            do_piv_ccw = do_move & is_piv_ccw
+            do_kink = do_move & is_kink
+
+            bu_n = np.where(do_move, np.uint8(0), bu)
+            bv_n = np.where(do_piv_cw, cw_diag_bit_diag, bv)
+            bv_n = np.where(do_piv_ccw, ccw_diag_bit_diag, bv_n)
+            bv_n = np.where(do_kink, cw_diag_bit_diag | ccw_diag_bit_diag, bv_n)
+            bcw_n = np.where(do_piv_cw | do_kink, (bcw & (~cw_nbr_bit)) | cw_diag_bit_cw, bcw)
+            bccw_n = np.where(do_piv_ccw | do_kink, (bccw & (~ccw_nbr_bit)) | ccw_diag_bit_ccw, bccw)
+
+            _scatter_slot(m, u_slot, np.where(do_move, mv, mu))
+            _scatter_slot(m, v_slot, np.where(do_move, mu, mv))
+            _scatter_slot(en, u_slot, np.where(do_move, ev, eu))
+            _scatter_slot(en, v_slot, np.where(do_move, eu, ev))
+            _scatter_slot(me, u_slot, np.where(do_move, mev, meu))
+            _scatter_slot(me, v_slot, np.where(do_move, meu, mev))
+            _scatter_slot(bo, u_slot, bu_n)
+            _scatter_slot(bo, v_slot, bv_n)
+            _scatter_slot(bo, cw_slot, bcw_n)
+            _scatter_slot(bo, ccw_slot, bccw_n)
+
+            moved = moved | do_move
 
     # Write back to (B, H, W)
     state.matter = _unpack_blocks(m, oy, ox)

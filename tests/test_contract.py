@@ -22,7 +22,10 @@ from src.tclg_cpu import (
     BOND_S,
     BOND_W,
     E_MAX,
+    MEMB,
     RAW_NUTRIENT,
+    WIRE,
+    LatticeState,
     PhysicsParams,
     init_lattice,
     step_lattice,
@@ -199,3 +202,205 @@ def test_no_cheating_static_audit() -> None:
     ]
     for pattern in forbidden:
         assert re.search(pattern, text) is None, f"Forbidden construct matched: {pattern}"
+
+
+def _lyapunov_phi(state: LatticeState) -> np.ndarray:
+    """Compute per-world thermodynamic potential Phi = sum(energy) + 2 * N_bonds."""
+    total_e = np.sum(state.energy, axis=(1, 2), dtype=np.int64)
+    # Each undirected bond sets 2 bits across the lattice, so popcount sum == 2 * N_bonds
+    pop = np.unpackbits(state.bonds, axis=-1).reshape(state.bonds.shape[0], -1).sum(axis=1, dtype=np.int64)
+    return total_e + pop
+
+
+def test_lyapunov_non_increasing_all_14_monomers() -> None:
+    """At energy_inflow=0, no monomer operation may ever increase Phi = sum(E) + 2*N_bonds."""
+    params = PhysicsParams(
+        temperature=0.02,
+        energy_inflow=0.0,
+        p_diss=0.0,  # Zero passive dissipation to test pure catalytic/control energy balance!
+        p_abiotic=0.0,
+        affinity_bias=0.4,
+    )
+    # Build 14 worlds (one focused on each monomer type 2..15 mixed with neighbors & bonds)
+    # plus 2 fully random mixed worlds
+    b_size, h, w = 16, 16, 16
+    rng = np.random.default_rng(31415)
+    matter = np.zeros((b_size, h, w), dtype=np.uint8)
+    bonds = np.zeros((b_size, h, w), dtype=np.uint8)
+    energy = rng.integers(0, E_MAX + 1, size=(b_size, h, w), dtype=np.uint8)
+    meta = rng.integers(0, 16, size=(b_size, h, w), dtype=np.uint8)
+
+    for idx in range(14):
+        m_type = idx + 2
+        # Populate 40% with target monomer, 30% with random other monomers, 20% RAW_NUTRIENT, 10% VACUUM
+        u = rng.random((h, w))
+        grid = np.zeros((h, w), dtype=np.uint8)
+        grid[u < 0.40] = m_type
+        grid[(u >= 0.40) & (u < 0.70)] = rng.integers(2, 16, size=int(((u >= 0.40) & (u < 0.70)).sum()), dtype=np.uint8)
+        grid[(u >= 0.70) & (u < 0.90)] = RAW_NUTRIENT
+        matter[idx] = grid
+
+    for idx in (14, 15):
+        matter[idx] = rng.integers(0, 16, size=(h, w), dtype=np.uint8)
+
+    # Seed valid symmetric bonds between adjacent functional monomers
+    for b in range(b_size):
+        for y in range(h):
+            for x in range(w):
+                if matter[b, y, x] >= 2 and matter[b, y, (x + 1) % w] >= 2 and rng.random() < 0.35:
+                    bonds[b, y, x] |= BOND_E
+                    bonds[b, y, (x + 1) % w] |= BOND_W
+                if matter[b, y, x] >= 2 and matter[b, (y + 1) % h, x] >= 2 and rng.random() < 0.35:
+                    bonds[b, y, x] |= BOND_S
+                    bonds[b, (y + 1) % h, x] |= BOND_N
+
+    state = LatticeState(
+        matter=matter,
+        bonds=bonds,
+        energy=energy,
+        meta=meta,
+        e_field=np.ones((h, w), dtype=np.float32),
+        step=0,
+    )
+    initial_mass = np.sum(state.matter > 0, axis=(1, 2), dtype=np.int64)
+    assert_invariants(state, initial_mass)
+
+    prev_phi = _lyapunov_phi(state)
+    for _ in range(80):
+        step_lattice(state, params, seed=555)
+        assert_invariants(state, initial_mass)
+        curr_phi = _lyapunov_phi(state)
+        assert np.all(curr_phi <= prev_phi), (
+            f"Lyapunov potential Phi increased at step {state.step}: "
+            f"prev={prev_phi}, curr={curr_phi}"
+        )
+        prev_phi = curr_phi
+
+
+def test_polymer_pivot_and_kink_invariants() -> None:
+    """Verify Degree-1 Pivot and Degree-2 Kink Flip move bonded polymers while conserving bonds/mass/energy."""
+    # Set temperature > 0 for p_poly_move, but test exact conservation on steps where no bond breaks
+    # We use two small worlds: World 0 has a dimer (pivot), World 1 has a 3-cell L-kink (kink flip).
+    h, w = 8, 8
+    matter = np.zeros((2, h, w), dtype=np.uint8)
+    bonds = np.zeros((2, h, w), dtype=np.uint8)
+    energy = np.zeros((2, h, w), dtype=np.uint8)
+    meta = np.zeros((2, h, w), dtype=np.uint8)
+
+    # World 0: dimer at (2,2)-(2,3)
+    matter[0, 2, 2] = WIRE
+    matter[0, 2, 3] = WIRE
+    bonds[0, 2, 2] = BOND_E
+    bonds[0, 2, 3] = BOND_W
+    energy[0, 2, 2] = 5
+
+    # World 1: 3-cell L-kink at (2,2)-(2,3)-(3,2)
+    matter[1, 2, 2] = WIRE
+    matter[1, 2, 3] = WIRE
+    matter[1, 3, 2] = WIRE
+    bonds[1, 2, 2] = BOND_E | BOND_S
+    bonds[1, 2, 3] = BOND_W
+    bonds[1, 3, 2] = BOND_N
+    energy[1, 2, 2] = 7
+
+    state = LatticeState(
+        matter=matter,
+        bonds=bonds,
+        energy=energy,
+        meta=meta,
+        e_field=np.zeros((h, w), dtype=np.float32),
+        step=0,
+    )
+    initial_mass = np.sum(state.matter > 0, axis=(1, 2), dtype=np.int64)
+    orig_m0 = matter[0].copy()
+    orig_m1 = matter[1].copy()
+
+    # Use tiny T=0.001 with high p_poly_move_scale=500 so pivot/kink happens rapidly while bond-break ~0
+    params = PhysicsParams(
+        temperature=0.001,
+        energy_inflow=0.0,
+        p_diss=0.0,
+        p_abiotic=0.0,
+        p_poly_move_scale=500.0,
+    )
+    moved_0 = False
+    moved_1 = False
+    for _ in range(30):
+        step_lattice(state, params, seed=101)
+        assert_invariants(state, initial_mass)
+        if not np.array_equal(state.matter[0], orig_m0):
+            moved_0 = True
+        if not np.array_equal(state.matter[1], orig_m1):
+            moved_1 = True
+
+    assert moved_0, "Dimer failed to perform Degree-1 Pivot"
+    assert moved_1, "L-trimer failed to perform Degree-2 Kink Flip"
+
+
+def test_memb_no_diagonal_tunneling() -> None:
+    """A closed 1-cell bonded MEMB ring must completely trap internal RAW_NUTRIENT against diffusion."""
+    h, w = 8, 8
+    matter = np.zeros((1, h, w), dtype=np.uint8)
+    bonds = np.zeros((1, h, w), dtype=np.uint8)
+    energy = np.zeros((1, h, w), dtype=np.uint8)
+    meta = np.zeros((1, h, w), dtype=np.uint8)
+
+    # Closed 4x4 MEMB ring around interior (3,3), (3,4), (4,3), (4,4):
+    # Perimeter cells: y in 2..5, x in 2..5 on boundary
+    ring = [
+        (2, 2), (2, 3), (2, 4), (2, 5),
+        (3, 5), (4, 5), (5, 5),
+        (5, 4), (5, 3), (5, 2),
+        (4, 2), (3, 2),
+    ]
+    for y, x in ring:
+        matter[0, y, x] = MEMB
+    # Bond consecutive ring cells
+    for i in range(len(ring)):
+        y1, x1 = ring[i]
+        y2, x2 = ring[(i + 1) % len(ring)]
+        dy, dx = y2 - y1, x2 - x1
+        if dy == 0 and dx == 1:
+            bonds[0, y1, x1] |= BOND_E
+            bonds[0, y2, x2] |= BOND_W
+        elif dy == 0 and dx == -1:
+            bonds[0, y1, x1] |= BOND_W
+            bonds[0, y2, x2] |= BOND_E
+        elif dy == 1 and dx == 0:
+            bonds[0, y1, x1] |= BOND_S
+            bonds[0, y2, x2] |= BOND_N
+        elif dy == -1 and dx == 0:
+            bonds[0, y1, x1] |= BOND_N
+            bonds[0, y2, x2] |= BOND_S
+
+    # Place RAW_NUTRIENT strictly inside the ring
+    matter[0, 3, 3] = RAW_NUTRIENT
+    matter[0, 4, 4] = RAW_NUTRIENT
+
+    state = LatticeState(
+        matter=matter,
+        bonds=bonds,
+        energy=energy,
+        meta=meta,
+        e_field=np.zeros((h, w), dtype=np.float32),
+        step=0,
+    )
+    initial_mass = np.sum(state.matter > 0, axis=(1, 2), dtype=np.int64)
+    assert_invariants(state, initial_mass)
+
+    # T=0 so ring stays intact, p_diff=1.0 and memb_barrier=1.0 to maximally stress-test tunneling
+    params = PhysicsParams(
+        temperature=0.0,
+        energy_inflow=0.0,
+        p_diss=0.0,
+        p_abiotic=0.0,
+        p_diff=1.0,
+        memb_barrier=1.0,
+    )
+    for _ in range(200):
+        step_lattice(state, params, seed=777)
+        assert_invariants(state, initial_mass)
+        interior = state.matter[0, 3:5, 3:5]
+        assert int(np.sum(interior == RAW_NUTRIENT)) == 2, (
+            f"RAW_NUTRIENT tunneled out of closed 1-cell MEMB ring at step {state.step}"
+        )
