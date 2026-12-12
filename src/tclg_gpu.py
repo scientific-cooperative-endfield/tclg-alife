@@ -129,7 +129,7 @@ if cuda is not None:
         seed,          # uint32
         oy,            # int32
         ox,            # int32
-        flux_counts,   # (B * 3,) int64: [synth, bond, cleave]
+        flux_counts,   # (B * 5,) int64: [synth, bond, cleave, synth_born_exact, synth_born_err]
     ):
         B = matter.shape[0]
         H = matter.shape[1]
@@ -395,7 +395,8 @@ if cuda is not None:
                             tmpl = mccw
 
                     if nut_slot >= 0 and tmpl >= uint8(2):
-                        if u_err < p_copy_err:
+                        is_copy_err = u_err < p_copy_err
+                        if is_copy_err:
                             prod = uint8((r_err_type % uint32(NUM_MONOMER_TYPES)) + uint32(2))
                         else:
                             prod = tmpl
@@ -409,7 +410,12 @@ if cuda is not None:
                         else:
                             mdiag = prod
                             mediag = uint8(0)
-                        cuda.atomic.add(flux_counts, b * 3 + 0, 1)
+                        cuda.atomic.add(flux_counts, b * 5 + 0, 1)
+                        if prod == uint8(SYNTH):
+                            if is_copy_err:
+                                cuda.atomic.add(flux_counts, b * 5 + 4, 1)
+                            else:
+                                cuda.atomic.add(flux_counts, b * 5 + 3, 1)
 
             elif ms == uint8(BOND):
                 if es >= e_bond:
@@ -427,22 +433,22 @@ if cuda is not None:
                         es = uint8(es - e_bond)
                         bcw = bcw | cw_diag_bit_cw
                         bdiag = bdiag | cw_diag_bit_diag
-                        cuda.atomic.add(flux_counts, b * 3 + 1, 1)
+                        cuda.atomic.add(flux_counts, b * 5 + 1, 1)
                     elif mccw >= uint8(2) and mdiag >= uint8(2) and ((bccw & ccw_diag_bit_ccw) == uint8(0)) and val_ccw and val_diag:
                         es = uint8(es - e_bond)
                         bccw = bccw | ccw_diag_bit_ccw
                         bdiag = bdiag | ccw_diag_bit_diag
-                        cuda.atomic.add(flux_counts, b * 3 + 1, 1)
+                        cuda.atomic.add(flux_counts, b * 5 + 1, 1)
                     elif mcw >= uint8(2) and (not bonded_cw) and val_s and val_cw:
                         es = uint8(es - e_bond)
                         bs = bs | cw_self_bit
                         bcw = bcw | cw_nbr_bit
-                        cuda.atomic.add(flux_counts, b * 3 + 1, 1)
+                        cuda.atomic.add(flux_counts, b * 5 + 1, 1)
                     elif mccw >= uint8(2) and (not bonded_ccw) and val_s and val_ccw:
                         es = uint8(es - e_bond)
                         bs = bs | ccw_self_bit
                         bccw = bccw | ccw_nbr_bit
-                        cuda.atomic.add(flux_counts, b * 3 + 1, 1)
+                        cuda.atomic.add(flux_counts, b * 5 + 1, 1)
 
             elif ms == uint8(CLEAVE):
                 if es >= e_cleave:
@@ -473,7 +479,7 @@ if cuda is not None:
                     if fired:
                         ne = int32(es) - int32(e_cleave) + e_cl_ret
                         es = uint8(E_MAX) if ne > E_MAX else uint8(ne)
-                        cuda.atomic.add(flux_counts, b * 3 + 2, 1)
+                        cuda.atomic.add(flux_counts, b * 5 + 2, 1)
 
             elif ms == uint8(PUMP_M):
                 if es >= e_pump_m:
@@ -750,7 +756,7 @@ class GPULatticeRunner:
         self.d_meta = cuda.to_device(np.ascontiguousarray(state.meta, dtype=np.uint8))
         self.d_e_field = cuda.to_device(np.ascontiguousarray(state.e_field, dtype=np.float32))
         self.e_field_host = np.array(state.e_field, dtype=np.float32, copy=True)
-        self.d_flux = cuda.to_device(np.zeros(self.batch * 3, dtype=np.int64))
+        self.d_flux = cuda.to_device(np.zeros(self.batch * 5, dtype=np.int64))
 
         if isinstance(params, PhysicsParams):
             self.params_list = [params] * self.batch
@@ -816,10 +822,10 @@ class GPULatticeRunner:
             self.step += 1
 
     def read_and_reset_flux(self) -> np.ndarray:
-        """Return accumulated [flux_synth, flux_bond, flux_cleave] of shape (B, 3) and reset to 0."""
+        """Return accumulated [synth, bond, cleave, synth_born_exact, synth_born_err] of shape (B, 5)."""
         cuda.synchronize()
-        arr = self.d_flux.copy_to_host().reshape(self.batch, 3)
-        self.d_flux.copy_to_device(np.zeros(self.batch * 3, dtype=np.int64))
+        arr = self.d_flux.copy_to_host().reshape(self.batch, 5)
+        self.d_flux.copy_to_device(np.zeros(self.batch * 5, dtype=np.int64))
         return arr
 
     def sync(self) -> None:
