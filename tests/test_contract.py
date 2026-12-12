@@ -17,13 +17,18 @@ import numpy as np
 import pytest
 
 from src.tclg_cpu import (
+    ANCHOR,
+    BOND,
     BOND_E,
     BOND_N,
     BOND_S,
     BOND_W,
+    DECAY_MULT,
     E_MAX,
+    E_MAX_TABLE,
     MEMB,
     RAW_NUTRIENT,
+    SYNTH,
     WIRE,
     LatticeState,
     PhysicsParams,
@@ -137,6 +142,7 @@ def test_heat_death_zero_energy_inflow() -> None:
     active_params = PhysicsParams(
         temperature=0.015,
         energy_inflow=0.5,
+        bg_inflow_ratio=0.15,  # Fast warmup to populate >20 initial bonds before Heat Death Phase B
         p_diss=0.02,
         p_abiotic=0.01,
         affinity_bias=0.5,
@@ -243,6 +249,7 @@ def test_lyapunov_non_increasing_all_14_monomers() -> None:
 
     for idx in (14, 15):
         matter[idx] = rng.integers(0, 16, size=(h, w), dtype=np.uint8)
+    energy = np.minimum(energy, E_MAX_TABLE[matter])
 
     # Seed valid symmetric bonds between adjacent functional monomers
     for b in range(b_size):
@@ -405,3 +412,69 @@ def test_memb_no_diagonal_tunneling() -> None:
         assert int(np.sum(interior == RAW_NUTRIENT)) == 2, (
             f"RAW_NUTRIENT tunneled out of closed 1-cell MEMB ring at step {state.step}"
         )
+
+
+def test_no_hidden_decay_discounts() -> None:
+    """Zero-Cheat Decay Audit (v1.3): ALL 14 monomer decay multipliers and bond factors must be 1.0."""
+    np.testing.assert_array_equal(
+        DECAY_MULT[2:16],
+        np.ones(14, dtype=np.float32),
+        err_msg="Hidden monomer decay discount detected in DECAY_MULT!",
+    )
+    default_p = PhysicsParams()
+    assert default_p.memb_decay_factor == 1.0, (
+        f"Expected memb_decay_factor=1.0, got {default_p.memb_decay_factor}"
+    )
+    assert default_p.bg_inflow_ratio == 0.0, (
+        f"Expected bg_inflow_ratio=0.0, got {default_p.bg_inflow_ratio}"
+    )
+
+
+def test_no_harv_no_life_in_light() -> None:
+    """At bg_inflow_ratio=0, p_abiotic=0, max light (inflow=1.0), a SYNTH+BOND+ANCH+MEMB
+    polymer without HARV (and without prey) MUST completely die out."""
+    b_size, h, w = 2, 16, 16
+    rng = np.random.default_rng(202613)
+    matter = np.zeros((b_size, h, w), dtype=np.uint8)
+    matter[rng.random((b_size, h, w)) < 0.45] = RAW_NUTRIENT
+    bonds = np.zeros((b_size, h, w), dtype=np.uint8)
+    energy = np.zeros((b_size, h, w), dtype=np.uint8)
+    meta = np.zeros((b_size, h, w), dtype=np.uint8)
+
+    # Seed a 4-cell bonded chain SYNTH-BOND-ANCH-MEMB with initial charge=6 in full light
+    for b in range(b_size):
+        chain = [SYNTH, BOND, ANCHOR, MEMB]
+        for i, m_id in enumerate(chain):
+            matter[b, 8, 6 + i] = m_id
+            energy[b, 8, 6 + i] = 6
+            if i > 0:
+                bonds[b, 8, 6 + i] |= BOND_W
+            if i < len(chain) - 1:
+                bonds[b, 8, 6 + i] |= BOND_E
+
+    state = LatticeState(
+        matter=matter,
+        bonds=bonds,
+        energy=energy,
+        meta=meta,
+        e_field=np.ones((h, w), dtype=np.float32),
+        step=0,
+    )
+    initial_mass = np.sum(state.matter > 0, axis=(1, 2), dtype=np.int64)
+    params = PhysicsParams(
+        temperature=0.04,
+        energy_inflow=1.0,
+        bg_inflow_ratio=0.0,
+        p_diss=0.05,
+        p_abiotic=0.0,
+        memb_decay_factor=1.0,
+    )
+    for _ in range(1200):
+        step_lattice(state, params, seed=9191)
+        assert_invariants(state, initial_mass)
+
+    assert int(np.sum(state.energy)) == 0, f"Non-HARV polymer retained energy in light: {int(np.sum(state.energy))}"
+    assert int(np.sum(state.bonds)) == 0, f"Non-HARV polymer retained bonds in light: {int(np.sum(state.bonds))}"
+    assert int(np.sum(state.matter >= 2)) == 0, (
+        f"Non-HARV polymer failed to die out in light: {int(np.sum(state.matter >= 2))} monomers left"
+    )

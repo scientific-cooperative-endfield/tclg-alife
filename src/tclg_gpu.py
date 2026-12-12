@@ -18,6 +18,8 @@ from src.tclg_cpu import (
     BOND,
     CLEAVE,
     E_MAX,
+    E_MAX_STD,
+    E_MAX_STORE,
     GATE,
     HARV,
     IF_EQ,
@@ -92,13 +94,15 @@ if cuda is not None:
         return uint8(2)
 
     @cuda.jit(device=True, inline=True)
+    def _e_max(m_id):
+        if m_id == uint8(STORE):
+            return uint8(E_MAX_STORE)
+        return uint8(E_MAX_STD)
+
+    @cuda.jit(device=True, inline=True)
     def _decay_mult(m_id):
         if m_id < uint8(2):
             return float32(0.0)
-        if m_id == uint8(MEMB):
-            return float32(0.5)
-        if m_id == uint8(ANCHOR):
-            return float32(0.6)
         return float32(1.0)
 
     @cuda.jit
@@ -131,7 +135,7 @@ if cuda is not None:
         seed,          # uint32
         oy,            # int32
         ox,            # int32
-        flux_counts,   # (B * 6,) int64: [synth, bond, cleave_bond, synth_exact, synth_err, cleave_lysis]
+        flux_counts,   # (B * 7,) int64: [synth, bond, cleave_bond, synth_exact, synth_err, cleave_lysis, synth_night]
     ):
         B = matter.shape[0]
         H = matter.shape[1]
@@ -242,24 +246,25 @@ if cuda is not None:
             rng_s, r_abio_type = _rng_next_u32(rng_s)
 
             if inflow > float32(0.0):
+                emax_s = _e_max(ms)
                 if ms == uint8(HARV):
                     p_h = inflow * efs
                     if p_h > float32(1.0):
                         p_h = float32(1.0)
                     if u_harv < p_h:
                         ne = int32(es) + 2
-                        es = uint8(E_MAX) if ne > E_MAX else uint8(ne)
-                elif ms >= uint8(RAW_NUTRIENT):
+                        es = emax_s if ne > int32(emax_s) else uint8(ne)
+                elif ms >= uint8(RAW_NUTRIENT) and bg_ratio > float32(0.0):
                     p_bg = inflow * bg_ratio * efs
                     if p_bg > float32(1.0):
                         p_bg = float32(1.0)
                     if u_harv < p_bg:
                         ne = int32(es) + 1
-                        es = uint8(E_MAX) if ne > E_MAX else uint8(ne)
+                        es = emax_s if ne > int32(emax_s) else uint8(ne)
 
-            # Passive dissipation
+            # Passive dissipation (0.25x on STORE, 1.0x on all other types)
             if es > uint8(0):
-                p_d = p_diss * float32(0.5) if ms == uint8(STORE) else p_diss
+                p_d = p_diss * float32(0.25) if ms == uint8(STORE) else p_diss
                 if u_diss < p_d:
                     es = uint8(es - uint8(1))
 
@@ -319,6 +324,8 @@ if cuda is not None:
             s_flag = (mes >> uint8(2)) & uint8(3)
             bonded_cw = (bs & cw_self_bit) != uint8(0)
             bonded_ccw = (bs & ccw_self_bit) != uint8(0)
+            emax_cw = _e_max(mcw)
+            emax_ccw = _e_max(mccw)
 
             pref_cw = s_dir == cw_dir
             pref_ccw = s_dir == ccw_dir
@@ -327,11 +334,11 @@ if cuda is not None:
 
             if ms == uint8(HARV):
                 if es >= uint8(3) and (bonded_cw or bonded_ccw):
-                    if pick_cw and ecw < uint8(E_MAX):
+                    if pick_cw and ecw < emax_cw:
                         es = uint8(es - uint8(1))
                         ecw = uint8(ecw + uint8(1))
                         mecw = cw_dir | uint8(4)
-                    elif pick_ccw and eccw < uint8(E_MAX):
+                    elif pick_ccw and eccw < emax_ccw:
                         es = uint8(es - uint8(1))
                         eccw = uint8(eccw + uint8(1))
                         meccw = ccw_dir | uint8(4)
@@ -344,23 +351,29 @@ if cuda is not None:
                     )
                     if not block_has_memb:
                         if mcw >= uint8(RAW_NUTRIENT) and ecw < uint8(3):
-                            es = uint8(es - uint8(1))
-                            ecw = uint8(ecw + uint8(1))
+                            need = uint8(3 - ecw)
+                            avail = uint8(es - uint8(1))
+                            tx = need if need < avail else avail
+                            es = uint8(es - tx)
+                            ecw = uint8(ecw + tx)
                         elif mccw >= uint8(RAW_NUTRIENT) and eccw < uint8(3):
-                            es = uint8(es - uint8(1))
-                            eccw = uint8(eccw + uint8(1))
+                            need = uint8(3 - eccw)
+                            avail = uint8(es - uint8(1))
+                            tx = need if need < avail else avail
+                            es = uint8(es - tx)
+                            eccw = uint8(eccw + tx)
 
             elif ms == uint8(WIRE):
                 if es >= uint8(2) and (bonded_cw or bonded_ccw):
                     wire_amt = uint8(2) if (es - uint8(1)) > uint8(2) else uint8(es - uint8(1))
-                    if pick_cw and ecw < uint8(E_MAX):
-                        rem_cap = uint8(E_MAX - ecw)
+                    if pick_cw and ecw < emax_cw:
+                        rem_cap = uint8(emax_cw - ecw)
                         tx = wire_amt if wire_amt < rem_cap else rem_cap
                         es = uint8(es - tx)
                         ecw = uint8(ecw + tx)
                         mecw = cw_dir | uint8(4)
-                    elif pick_ccw and eccw < uint8(E_MAX):
-                        rem_cap = uint8(E_MAX - eccw)
+                    elif pick_ccw and eccw < emax_ccw:
+                        rem_cap = uint8(emax_ccw - eccw)
                         tx = wire_amt if wire_amt < rem_cap else rem_cap
                         es = uint8(es - tx)
                         eccw = uint8(eccw + tx)
@@ -369,14 +382,16 @@ if cuda is not None:
             elif ms == uint8(STORE):
                 if es >= uint8(2):
                     st_amt = uint8(2) if (es - uint8(1)) > uint8(2) else uint8(es - uint8(1))
-                    if bonded_cw and mcw >= uint8(SYNTH) and ecw < uint8(6):
-                        es = uint8(es - st_amt)
-                        ne = int32(ecw) + int32(st_amt)
-                        ecw = uint8(E_MAX) if ne > E_MAX else uint8(ne)
-                    elif bonded_ccw and mccw >= uint8(SYNTH) and eccw < uint8(6):
-                        es = uint8(es - st_amt)
-                        ne = int32(eccw) + int32(st_amt)
-                        eccw = uint8(E_MAX) if ne > E_MAX else uint8(ne)
+                    if bonded_cw and mcw >= uint8(SYNTH) and ecw < emax_cw:
+                        rem_cap = uint8(emax_cw - ecw)
+                        tx = st_amt if st_amt < rem_cap else rem_cap
+                        es = uint8(es - tx)
+                        ecw = uint8(ecw + tx)
+                    elif bonded_ccw and mccw >= uint8(SYNTH) and eccw < emax_ccw:
+                        rem_cap = uint8(emax_ccw - eccw)
+                        tx = st_amt if st_amt < rem_cap else rem_cap
+                        es = uint8(es - tx)
+                        eccw = uint8(eccw + tx)
 
             elif ms == uint8(SYNTH):
                 if es >= e_synth:
@@ -443,12 +458,14 @@ if cuda is not None:
                             else:
                                 mdiag = prod
                                 mediag = uint8(0)
-                            cuda.atomic.add(flux_counts, b * 6 + 0, 1)
+                            cuda.atomic.add(flux_counts, b * 7 + 0, 1)
+                            if not is_day:
+                                cuda.atomic.add(flux_counts, b * 7 + 6, 1)
                             if prod == uint8(SYNTH):
                                 if is_copy_err:
-                                    cuda.atomic.add(flux_counts, b * 6 + 4, 1)
+                                    cuda.atomic.add(flux_counts, b * 7 + 4, 1)
                                 else:
-                                    cuda.atomic.add(flux_counts, b * 6 + 3, 1)
+                                    cuda.atomic.add(flux_counts, b * 7 + 3, 1)
 
             elif ms == uint8(BOND):
                 if es >= e_bond:
@@ -477,22 +494,22 @@ if cuda is not None:
                             es = uint8(es - e_bond)
                             bcw = bcw | cw_diag_bit_cw
                             bdiag = bdiag | cw_diag_bit_diag
-                            cuda.atomic.add(flux_counts, b * 6 + 1, 1)
+                            cuda.atomic.add(flux_counts, b * 7 + 1, 1)
                         elif mccw >= uint8(2) and mdiag >= uint8(2) and ((bccw & ccw_diag_bit_ccw) == uint8(0)) and val_ccw and val_diag:
                             es = uint8(es - e_bond)
                             bccw = bccw | ccw_diag_bit_ccw
                             bdiag = bdiag | ccw_diag_bit_diag
-                            cuda.atomic.add(flux_counts, b * 6 + 1, 1)
+                            cuda.atomic.add(flux_counts, b * 7 + 1, 1)
                         elif mcw >= uint8(2) and (not bonded_cw) and val_s and val_cw:
                             es = uint8(es - e_bond)
                             bs = bs | cw_self_bit
                             bcw = bcw | cw_nbr_bit
-                            cuda.atomic.add(flux_counts, b * 6 + 1, 1)
+                            cuda.atomic.add(flux_counts, b * 7 + 1, 1)
                         elif mccw >= uint8(2) and (not bonded_ccw) and val_s and val_ccw:
                             es = uint8(es - e_bond)
                             bs = bs | ccw_self_bit
                             bccw = bccw | ccw_nbr_bit
-                            cuda.atomic.add(flux_counts, b * 6 + 1, 1)
+                            cuda.atomic.add(flux_counts, b * 7 + 1, 1)
 
             elif ms == uint8(CLEAVE):
                 fired = False
@@ -527,34 +544,38 @@ if cuda is not None:
 
                     if fired:
                         ne = int32(es) - int32(e_cleave) + e_cl_ret
-                        es = uint8(E_MAX) if ne > E_MAX else uint8(ne)
-                        cuda.atomic.add(flux_counts, b * 6 + 2, 1)
+                        es = uint8(E_MAX_STD) if ne > E_MAX_STD else uint8(ne)
+                        cuda.atomic.add(flux_counts, b * 7 + 2, 1)
 
                 # Mode B: Catabolic lysis of unbonded orthogonal monomer (requires bonds[self] != 0)
                 fired_lys = False
                 if (not fired) and bs != uint8(0):
                     if mcw >= uint8(2) and bcw == uint8(0) and ((mcw != uint8(MEMB)) or (u_armor < memb_barrier)):
                         mcw = uint8(RAW_NUTRIENT)
+                        if ecw > uint8(E_MAX_STD):
+                            ecw = uint8(E_MAX_STD)
                         mecw = uint8(0)
                         ne = int32(es) + 2
-                        es = uint8(E_MAX) if ne > E_MAX else uint8(ne)
+                        es = uint8(E_MAX_STD) if ne > E_MAX_STD else uint8(ne)
                         fired_lys = True
-                        cuda.atomic.add(flux_counts, b * 6 + 5, 1)
+                        cuda.atomic.add(flux_counts, b * 7 + 5, 1)
                     elif mccw >= uint8(2) and bccw == uint8(0) and ((mccw != uint8(MEMB)) or (u_armor < memb_barrier)):
                         mccw = uint8(RAW_NUTRIENT)
+                        if eccw > uint8(E_MAX_STD):
+                            eccw = uint8(E_MAX_STD)
                         meccw = uint8(0)
                         ne = int32(es) + 2
-                        es = uint8(E_MAX) if ne > E_MAX else uint8(ne)
+                        es = uint8(E_MAX_STD) if ne > E_MAX_STD else uint8(ne)
                         fired_lys = True
-                        cuda.atomic.add(flux_counts, b * 6 + 5, 1)
+                        cuda.atomic.add(flux_counts, b * 7 + 5, 1)
 
                 # Heterotrophic energy push to bonded neighbor when idle and energy >= 3
                 if (not fired) and (not fired_lys) and es >= uint8(3) and (bonded_cw or bonded_ccw):
-                    if pick_cw and ecw < uint8(E_MAX):
+                    if pick_cw and ecw < emax_cw:
                         es = uint8(es - uint8(1))
                         ecw = uint8(ecw + uint8(1))
                         mecw = cw_dir | uint8(4)
-                    elif pick_ccw and eccw < uint8(E_MAX):
+                    elif pick_ccw and eccw < emax_ccw:
                         es = uint8(es - uint8(1))
                         eccw = uint8(eccw + uint8(1))
                         meccw = ccw_dir | uint8(4)
@@ -583,10 +604,10 @@ if cuda is not None:
 
             elif ms == uint8(PUMP_E):
                 if es >= uint8(e_pump_e + uint8(2)):
-                    if (pref_cw or (not pref_ccw)) and ecw <= uint8(E_MAX - 2):
+                    if (pref_cw or (not pref_ccw)) and uint8(ecw + uint8(2)) <= emax_cw:
                         es = uint8(es - uint8(e_pump_e + uint8(2)))
                         ecw = uint8(ecw + uint8(2))
-                    elif eccw <= uint8(E_MAX - 2):
+                    elif uint8(eccw + uint8(2)) <= emax_ccw:
                         es = uint8(es - uint8(e_pump_e + uint8(2)))
                         eccw = uint8(eccw + uint8(2))
 
@@ -600,23 +621,23 @@ if cuda is not None:
                     ifeq_flag = uint8(4) if eq_match else uint8(8)
                     if not eq_match:
                         mes = ((s_dir + uint8(1)) & uint8(3)) | (s_flag << uint8(2))
-                    if pick_cw and ecw < uint8(E_MAX):
+                    if pick_cw and ecw < emax_cw:
                         es = uint8(es - uint8(e_ctrl + uint8(1)))
                         ecw = uint8(ecw + uint8(1))
                         mecw = cw_dir | ifeq_flag
-                    elif pick_ccw and eccw < uint8(E_MAX):
+                    elif pick_ccw and eccw < emax_ccw:
                         es = uint8(es - uint8(e_ctrl + uint8(1)))
                         eccw = uint8(eccw + uint8(1))
                         meccw = ccw_dir | ifeq_flag
 
             elif ms == uint8(SPLIT_E):
-                if es >= uint8(e_ctrl + uint8(2)) and bonded_cw and bonded_ccw and ecw < uint8(E_MAX) and eccw < uint8(E_MAX):
+                if es >= uint8(e_ctrl + uint8(2)) and bonded_cw and bonded_ccw and ecw < emax_cw and eccw < emax_ccw:
                     rem = uint8(es - e_ctrl)
                     half = rem >> uint8(1)
                     if half > uint8(2):
                         half = uint8(2)
-                    c1 = uint8(E_MAX - ecw)
-                    c2 = uint8(E_MAX - eccw)
+                    c1 = uint8(emax_cw - ecw)
+                    c2 = uint8(emax_ccw - eccw)
                     tx1 = half if half < c1 else c1
                     tx2 = half if half < c2 else c2
                     es = uint8(es - e_ctrl - tx1 - tx2)
@@ -629,11 +650,11 @@ if cuda is not None:
                 if es >= uint8(2) and (bonded_cw or bonded_ccw):
                     new_dir = (s_dir + uint8(1)) & uint8(3)
                     mes = new_dir | (s_flag << uint8(2))
-                    if bonded_cw and ((new_dir == cw_dir) or (not bonded_ccw)) and ecw < uint8(E_MAX):
+                    if bonded_cw and ((new_dir == cw_dir) or (not bonded_ccw)) and ecw < emax_cw:
                         es = uint8(es - uint8(1))
                         ecw = uint8(ecw + uint8(1))
                         mecw = cw_dir | uint8(4)
-                    elif bonded_ccw and eccw < uint8(E_MAX):
+                    elif bonded_ccw and eccw < emax_ccw:
                         es = uint8(es - uint8(1))
                         eccw = uint8(eccw + uint8(1))
                         meccw = ccw_dir | uint8(4)
@@ -642,14 +663,14 @@ if cuda is not None:
                 has_nut_blk = (mcw == uint8(RAW_NUTRIENT)) or (mccw == uint8(RAW_NUTRIENT)) or (mdiag == uint8(RAW_NUTRIENT))
                 if es >= uint8(2) and has_nut_blk and (bonded_cw or bonded_ccw):
                     gate_amt = uint8(2) if (es - uint8(1)) > uint8(2) else uint8(es - uint8(1))
-                    if pick_cw and ecw < uint8(E_MAX):
-                        rem_cap = uint8(E_MAX - ecw)
+                    if pick_cw and ecw < emax_cw:
+                        rem_cap = uint8(emax_cw - ecw)
                         tx = gate_amt if gate_amt < rem_cap else rem_cap
                         es = uint8(es - tx)
                         ecw = uint8(ecw + tx)
                         mecw = cw_dir | uint8(4)
-                    elif pick_ccw and eccw < uint8(E_MAX):
-                        rem_cap = uint8(E_MAX - eccw)
+                    elif pick_ccw and eccw < emax_ccw:
+                        rem_cap = uint8(emax_ccw - eccw)
                         tx = gate_amt if gate_amt < rem_cap else rem_cap
                         es = uint8(es - tx)
                         eccw = uint8(eccw + tx)
@@ -687,6 +708,8 @@ if cuda is not None:
                     dm = memb_dec_fac if ms == uint8(MEMB) else _decay_mult(ms)
                     if u_dec < p_decay_base * dm:
                         m[s] = uint8(RAW_NUTRIENT)
+                        if en[s] > uint8(E_MAX_STD):
+                            en[s] = uint8(E_MAX_STD)
                         me[s] = uint8(0)
 
         # ------------------------------------------------------------------
@@ -839,7 +862,7 @@ class GPULatticeRunner:
             ef3 = state.e_field
         self.d_e_field = cuda.to_device(np.ascontiguousarray(ef3, dtype=np.float32))
         self.e_field_host = np.array(state.e_field, dtype=np.float32, copy=True)
-        self.d_flux = cuda.to_device(np.zeros(self.batch * 6, dtype=np.int64))
+        self.d_flux = cuda.to_device(np.zeros(self.batch * 7, dtype=np.int64))
 
         if isinstance(params, PhysicsParams):
             self.params_list = [params] * self.batch
@@ -909,10 +932,10 @@ class GPULatticeRunner:
             self.step += 1
 
     def read_and_reset_flux(self) -> np.ndarray:
-        """Return accumulated [synth, bond, cleave_bond, synth_exact, synth_err, cleave_lysis] of shape (B, 6)."""
+        """Return accumulated [synth, bond, cleave_bond, synth_exact, synth_err, cleave_lysis, synth_night] of shape (B, 7)."""
         cuda.synchronize()
-        arr = self.d_flux.copy_to_host().reshape(self.batch, 6)
-        self.d_flux.copy_to_device(np.zeros(self.batch * 6, dtype=np.int64))
+        arr = self.d_flux.copy_to_host().reshape(self.batch, 7)
+        self.d_flux.copy_to_device(np.zeros(self.batch * 7, dtype=np.int64))
         return arr
 
     def sync(self) -> None:

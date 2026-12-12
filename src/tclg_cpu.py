@@ -38,6 +38,8 @@ BOND_S = 4
 BOND_W = 8
 
 E_MAX = 15
+E_MAX_STD = 6
+E_MAX_STORE = 15
 
 # Margolus 2x2 offsets cycling over t % 4
 MARGOLUS_OFFSETS = ((0, 0), (1, 1), (1, 0), (0, 1))
@@ -49,27 +51,32 @@ POPCOUNT4 = np.array(
 V_MAX = np.array(
     [0, 0, 2, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 2], dtype=np.uint8
 )
+E_MAX_TABLE = np.array(
+    [6, 6, 6, 6, 6, 6, 15, 6, 6, 6, 6, 6, 6, 6, 6, 6], dtype=np.uint8
+)
+# Zero-Cheat Decay Audit (v1.3): ALL 14 functional monomers decay at exactly 1.0x
 DECAY_MULT = np.array(
-    [0.0, 0.0, 0.5, 0.6, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+    [0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
     dtype=np.float32,
 )
 
 
 @dataclass(frozen=True)
 class PhysicsParams:
-    """Physical constants for TCLG v1.0 (see spec/physics.md)."""
+    """Physical constants for TCLG v1.3 (see spec/physics.md)."""
 
     temperature: float = 0.02
     energy_inflow: float = 0.25
-    bg_inflow_ratio: float = 0.15
+    bg_inflow_ratio: float = 0.0
     p_diss: float = 0.04
     p_abiotic: float = 0.002
     p_diff: float = 0.5
     p_poly_move_scale: float = 8.0
     memb_barrier: float = 0.05
-    memb_decay_factor: float = 0.5
+    memb_decay_factor: float = 1.0
     day_period: int = 0
-    light_width_frac: float = 0.50
+    light_width_frac: float = 0.30
+    n_light_bands: int = 1
     affinity_bias: float = 0.4
     e_synth: int = 4
     e_bond: int = 3
@@ -119,11 +126,42 @@ def make_hydrothermal_field(height: int, width: int) -> np.ndarray:
 
 
 def make_photic_band_field(height: int, width: int, light_width_frac: float = 0.50) -> np.ndarray:
-    """Create a crisp photic band of width light_width_frac * height (E=1.0) + dark ocean (E=0.0)."""
+    """Create a crisp horizontal photic band of width light_width_frac * height (E=1.0) + dark ocean (E=0.0)."""
     lit_h = max(2, min(height, int(round(height * light_width_frac))))
     field = np.zeros((height, width), dtype=np.float32)
     field[:lit_h, :] = 1.0
     return field
+
+
+def make_photic_bands_field(
+    height: int,
+    width: int,
+    light_width_frac: float = 0.30,
+    n_light_bands: int = 1,
+) -> np.ndarray:
+    """Create n_light_bands periodic vertical light bands along x with total lit area light_width_frac."""
+    n_bands = max(1, int(n_light_bands))
+    period_x = max(2, width // n_bands)
+    band_w = max(2, min(period_x, int(round(width * light_width_frac / n_bands))))
+    field = np.zeros((height, width), dtype=np.float32)
+    xs = np.arange(width)
+    lit_cols = (xs % period_x) < band_w
+    field[:, lit_cols] = 1.0
+    return field
+
+
+def make_zone_map(e_field_2d: np.ndarray, twilight_width: int = 8) -> np.ndarray:
+    """Classify each cell of a 2D photic field into 0=LIGHT, 1=TWILIGHT (1..twilight_width from light), 2=DARK."""
+    h, w = e_field_2d.shape
+    lit = e_field_2d > 0.0
+    zone = np.full((h, w), 2, dtype=np.uint8)
+    zone[lit] = 0
+    cur = lit.copy()
+    for _ in range(twilight_width):
+        nxt = cur | np.roll(cur, 1, 0) | np.roll(cur, -1, 0) | np.roll(cur, 1, 1) | np.roll(cur, -1, 1)
+        zone[nxt & (zone == 2)] = 1
+        cur = nxt
+    return zone
 
 
 def _hash32(x: np.ndarray) -> np.ndarray:
@@ -305,19 +343,21 @@ def step_lattice(
         r_abio_type = rng.next_u32()
 
         if inflow > 0.0:
+            emax_s = E_MAX_TABLE[ms]
             is_harv = ms == HARV
             is_other_matter = (ms >= RAW_NUTRIENT) & (~is_harv)
 
             p_h = np.minimum(np.float32(1.0), inflow * efs)
             gain_h = is_harv & (u_harv < p_h)
-            es = np.where(gain_h, np.minimum(E_MAX, es.astype(np.int16) + 2).astype(np.uint8), es)
+            es = np.where(gain_h, np.minimum(emax_s, es.astype(np.int16) + 2).astype(np.uint8), es)
 
-            p_bg = np.minimum(np.float32(1.0), inflow * bg_ratio * efs)
-            gain_bg = is_other_matter & (u_harv < p_bg)
-            es = np.where(gain_bg, np.minimum(E_MAX, es.astype(np.int16) + 1).astype(np.uint8), es)
+            if params.bg_inflow_ratio > 0.0:
+                p_bg = np.minimum(np.float32(1.0), inflow * bg_ratio * efs)
+                gain_bg = is_other_matter & (u_harv < p_bg)
+                es = np.where(gain_bg, np.minimum(emax_s, es.astype(np.int16) + 1).astype(np.uint8), es)
 
-        # Passive dissipation
-        p_d = np.where(ms == STORE, p_diss * np.float32(0.5), p_diss)
+        # Passive dissipation (0.25x on STORE, 1.0x on all other types)
+        p_d = np.where(ms == STORE, p_diss * np.float32(0.25), p_diss)
         lose_e = (es > 0) & (u_diss < p_d)
         es = np.where(lose_e, es - np.uint8(1), es)
 
@@ -381,6 +421,8 @@ def step_lattice(
         s_flag = (mes >> np.uint8(2)) & np.uint8(3)
         bonded_cw = (bs & cw_self_bit) != 0
         bonded_ccw = (bs & ccw_self_bit) != 0
+        emax_cw = E_MAX_TABLE[mcw]
+        emax_ccw = E_MAX_TABLE[mccw]
 
         # Helper to choose preferred bonded neighbor (cw vs ccw) given s_dir
         pref_cw = (s_dir == cw_dir)
@@ -389,11 +431,11 @@ def step_lattice(
         pick_cw = bonded_cw & (pref_cw | (~bonded_ccw))
         pick_ccw = (~pick_cw) & bonded_ccw
 
-        # --- HARV (4): push 1 energy to bonded neighbor if energy >= 3,
+        # --- HARV (4): push 1 energy to bonded neighbor if energy >= 3 (respecting E_max(dst)),
         #     or collisional transfer (energy >= 4) to adjacent matter if no bonded neighbor in block ---
         act_harv = (ms == HARV) & (es >= 3) & (bonded_cw | bonded_ccw)
-        harv_cw = act_harv & pick_cw & (ecw < E_MAX)
-        harv_ccw = act_harv & pick_ccw & (eccw < E_MAX)
+        harv_cw = act_harv & pick_cw & (ecw < emax_cw)
+        harv_ccw = act_harv & pick_ccw & (eccw < emax_ccw)
         es = np.where(harv_cw | harv_ccw, es - np.uint8(1), es)
         ecw = np.where(harv_cw, ecw + np.uint8(1), ecw)
         mecw = np.where(harv_cw, (cw_dir | np.uint8(4)), mecw)
@@ -411,17 +453,25 @@ def step_lattice(
         harv_coll = (ms == HARV) & (~(bonded_cw | bonded_ccw)) & (~block_has_memb) & (es >= 4)
         hcoll_cw = harv_coll & (mcw >= RAW_NUTRIENT) & (ecw < 3)
         hcoll_ccw = harv_coll & (~hcoll_cw) & (mccw >= RAW_NUTRIENT) & (eccw < 3)
-        es = np.where(hcoll_cw | hcoll_ccw, es - np.uint8(1), es)
-        ecw = np.where(hcoll_cw, ecw + np.uint8(1), ecw)
-        eccw = np.where(hcoll_ccw, eccw + np.uint8(1), eccw)
+        hc_tx_cw = np.minimum(
+            np.where(ecw < 3, np.uint8(3) - ecw, np.uint8(0)),
+            np.where(es >= 4, es - np.uint8(1), np.uint8(0)),
+        )
+        hc_tx_ccw = np.minimum(
+            np.where(eccw < 3, np.uint8(3) - eccw, np.uint8(0)),
+            np.where(es >= 4, es - np.uint8(1), np.uint8(0)),
+        )
+        es = np.where(hcoll_cw, es - hc_tx_cw, np.where(hcoll_ccw, es - hc_tx_ccw, es))
+        ecw = np.where(hcoll_cw, ecw + hc_tx_cw, ecw)
+        eccw = np.where(hcoll_ccw, eccw + hc_tx_ccw, eccw)
 
-        # --- WIRE (5): conduct min(2, energy-1) along bond preferring dir ---
+        # --- WIRE (5): conduct min(2, energy-1, E_max(dst)-e_dst) along bond preferring dir ---
         act_wire = (ms == WIRE) & (es >= 2) & (bonded_cw | bonded_ccw)
         wire_amt = np.minimum(np.uint8(2), np.where(es >= 2, es - np.uint8(1), np.uint8(0)))
-        wire_cw = act_wire & pick_cw & (ecw < E_MAX)
-        wire_ccw = act_wire & pick_ccw & (eccw < E_MAX)
-        tx_cw = np.minimum(wire_amt, (E_MAX - ecw).astype(np.uint8))
-        tx_ccw = np.minimum(wire_amt, (E_MAX - eccw).astype(np.uint8))
+        wire_cw = act_wire & pick_cw & (ecw < emax_cw)
+        wire_ccw = act_wire & pick_ccw & (eccw < emax_ccw)
+        tx_cw = np.minimum(wire_amt, np.where(ecw < emax_cw, emax_cw - ecw, np.uint8(0)))
+        tx_ccw = np.minimum(wire_amt, np.where(eccw < emax_ccw, emax_ccw - eccw, np.uint8(0)))
         es = np.where(wire_cw, es - tx_cw, es)
         ecw = np.where(wire_cw, ecw + tx_cw, ecw)
         mecw = np.where(wire_cw, (cw_dir | np.uint8(4)), mecw)
@@ -429,15 +479,17 @@ def step_lattice(
         eccw = np.where(wire_ccw, eccw + tx_ccw, eccw)
         meccw = np.where(wire_ccw, (ccw_dir | np.uint8(4)), meccw)
 
-        # --- STORE (6): supply 1..2 energy to bonded catalytic/control neighbor with e < 6 ---
+        # --- STORE (6): supply min(2, e-1, E_max(dst)-e_dst) to bonded catalytic/control neighbor ---
         act_store = (ms == STORE) & (es >= 2)
-        need_cw = act_store & bonded_cw & (mcw >= SYNTH) & (ecw < 6)
-        need_ccw = act_store & (~need_cw) & bonded_ccw & (mccw >= SYNTH) & (eccw < 6)
+        need_cw = act_store & bonded_cw & (mcw >= SYNTH) & (ecw < emax_cw)
+        need_ccw = act_store & (~need_cw) & bonded_ccw & (mccw >= SYNTH) & (eccw < emax_ccw)
         st_amt = np.minimum(np.uint8(2), np.where(es >= 2, es - np.uint8(1), np.uint8(0)))
-        es = np.where(need_cw, es - st_amt, es)
-        ecw = np.where(need_cw, np.minimum(E_MAX, ecw.astype(np.int16) + st_amt).astype(np.uint8), ecw)
-        es = np.where(need_ccw, es - st_amt, es)
-        eccw = np.where(need_ccw, np.minimum(E_MAX, eccw.astype(np.int16) + st_amt).astype(np.uint8), eccw)
+        st_tx_cw = np.minimum(st_amt, np.where(ecw < emax_cw, emax_cw - ecw, np.uint8(0)))
+        st_tx_ccw = np.minimum(st_amt, np.where(eccw < emax_ccw, emax_ccw - eccw, np.uint8(0)))
+        es = np.where(need_cw, es - st_tx_cw, es)
+        ecw = np.where(need_cw, ecw + st_tx_cw, ecw)
+        es = np.where(need_ccw, es - st_tx_ccw, es)
+        eccw = np.where(need_ccw, eccw + st_tx_ccw, eccw)
 
         # --- SYNTH (7): allosteric template-directed transmutation of RAW_NUTRIENT ---
         act_synth = (ms == SYNTH) & (es >= params.e_synth)
@@ -545,7 +597,7 @@ def step_lattice(
         fire_cleave = cl_cd | cl_kd | cl_sc | cl_sk
 
         es_after_cl = np.minimum(
-            E_MAX,
+            E_MAX_STD,
             es.astype(np.int16) - params.e_cleave + params.e_cleave_ret,
         ).astype(np.uint8)
         es = np.where(fire_cleave, es_after_cl, es)
@@ -563,16 +615,18 @@ def step_lattice(
         lys_cw = act_lysis & (mcw >= 2) & (bcw == 0) & ((mcw != MEMB) | (u_armor < memb_bar))
         lys_ccw = act_lysis & (~lys_cw) & (mccw >= 2) & (bccw == 0) & ((mccw != MEMB) | (u_armor < memb_bar))
         fire_lysis = lys_cw | lys_ccw
-        es = np.where(fire_lysis, np.minimum(E_MAX, es.astype(np.int16) + 2).astype(np.uint8), es)
+        es = np.where(fire_lysis, np.minimum(E_MAX_STD, es.astype(np.int16) + 2).astype(np.uint8), es)
         mcw = np.where(lys_cw, np.uint8(RAW_NUTRIENT), mcw)
+        ecw = np.where(lys_cw, np.minimum(ecw, np.uint8(E_MAX_STD)), ecw)
         mecw = np.where(lys_cw, np.uint8(0), mecw)
         mccw = np.where(lys_ccw, np.uint8(RAW_NUTRIENT), mccw)
+        eccw = np.where(lys_ccw, np.minimum(eccw, np.uint8(E_MAX_STD)), eccw)
         meccw = np.where(lys_ccw, np.uint8(0), meccw)
 
         # Heterotrophic energy push to bonded neighbor when idle and energy >= 3
         act_cl_push = (ms == CLEAVE) & (~fire_cleave) & (~fire_lysis) & (es >= 3) & (bonded_cw | bonded_ccw)
-        clp_cw = act_cl_push & pick_cw & (ecw < E_MAX)
-        clp_ccw = act_cl_push & pick_ccw & (eccw < E_MAX)
+        clp_cw = act_cl_push & pick_cw & (ecw < emax_cw)
+        clp_ccw = act_cl_push & pick_ccw & (eccw < emax_ccw)
         es = np.where(clp_cw | clp_ccw, es - np.uint8(1), es)
         ecw = np.where(clp_cw, ecw + np.uint8(1), ecw)
         mecw = np.where(clp_cw, (cw_dir | np.uint8(4)), mecw)
@@ -608,8 +662,8 @@ def step_lattice(
 
         # --- PUMP_E (11): actively pump 2 energy to neighbor along dir (even unbonded) ---
         act_pe = (ms == PUMP_E) & (es >= (params.e_pump_e + 2))
-        pe_cw = act_pe & (pref_cw | (~pref_ccw)) & (ecw <= E_MAX - 2)
-        pe_ccw = act_pe & (~pe_cw) & (eccw <= E_MAX - 2)
+        pe_cw = act_pe & (pref_cw | (~pref_ccw)) & (ecw + np.uint8(2) <= emax_cw)
+        pe_ccw = act_pe & (~pe_cw) & (eccw + np.uint8(2) <= emax_ccw)
         es = np.where(pe_cw | pe_ccw, es - np.uint8(params.e_pump_e + 2), es)
         ecw = np.where(pe_cw, ecw + np.uint8(2), ecw)
         eccw = np.where(pe_ccw, eccw + np.uint8(2), eccw)
@@ -622,8 +676,8 @@ def step_lattice(
             | ((mccw > 0) & (mccw == mdiag))
         )
         ifeq_flag = np.where(eq_match, np.uint8(4), np.uint8(8))  # flag=1 vs flag=2
-        ifeq_cw = act_ifeq & pick_cw & (ecw < E_MAX)
-        ifeq_ccw = act_ifeq & pick_ccw & (eccw < E_MAX)
+        ifeq_cw = act_ifeq & pick_cw & (ecw < emax_cw)
+        ifeq_ccw = act_ifeq & pick_ccw & (eccw < emax_ccw)
         es = np.where(ifeq_cw | ifeq_ccw, es - np.uint8(params.e_ctrl + 1), es)
         mes = np.where(act_ifeq & (~eq_match), (((s_dir + np.uint8(1)) & np.uint8(3)) | (s_flag << np.uint8(2))), mes)
         ecw = np.where(ifeq_cw, ecw + np.uint8(1), ecw)
@@ -637,13 +691,13 @@ def step_lattice(
             & (es >= (params.e_ctrl + 2))
             & bonded_cw
             & bonded_ccw
-            & (ecw < E_MAX)
-            & (eccw < E_MAX)
+            & (ecw < emax_cw)
+            & (eccw < emax_ccw)
         )
         rem = np.where(act_split, es - np.uint8(params.e_ctrl), np.uint8(0))
         half = np.minimum(np.uint8(2), (rem >> np.uint8(1)).astype(np.uint8))
-        tx1 = np.minimum(half, (E_MAX - ecw).astype(np.uint8))
-        tx2 = np.minimum(half, (E_MAX - eccw).astype(np.uint8))
+        tx1 = np.minimum(half, np.where(ecw < emax_cw, emax_cw - ecw, np.uint8(0)))
+        tx2 = np.minimum(half, np.where(eccw < emax_ccw, emax_ccw - eccw, np.uint8(0)))
         es = np.where(act_split, es - np.uint8(params.e_ctrl) - tx1 - tx2, es)
         ecw = np.where(act_split, ecw + tx1, ecw)
         mecw = np.where(act_split, cw_dir | np.uint8(4), mecw)
@@ -653,8 +707,8 @@ def step_lattice(
         # --- TURN (14): rotate dir +1 and forward 1 energy ---
         act_turn = (ms == TURN) & (es >= 2) & (bonded_cw | bonded_ccw)
         new_dir = (s_dir + np.uint8(1)) & np.uint8(3)
-        turn_cw = act_turn & bonded_cw & ((new_dir == cw_dir) | (~bonded_ccw)) & (ecw < E_MAX)
-        turn_ccw = act_turn & (~turn_cw) & bonded_ccw & (eccw < E_MAX)
+        turn_cw = act_turn & bonded_cw & ((new_dir == cw_dir) | (~bonded_ccw)) & (ecw < emax_cw)
+        turn_ccw = act_turn & (~turn_cw) & bonded_ccw & (eccw < emax_ccw)
         mes = np.where(act_turn, new_dir | (s_flag << np.uint8(2)), mes)
         es = np.where(turn_cw | turn_ccw, es - np.uint8(1), es)
         ecw = np.where(turn_cw, ecw + np.uint8(1), ecw)
@@ -666,10 +720,10 @@ def step_lattice(
         has_nut_block = (mcw == RAW_NUTRIENT) | (mccw == RAW_NUTRIENT) | (mdiag == RAW_NUTRIENT)
         act_gate = (ms == GATE) & (es >= 2) & has_nut_block & (bonded_cw | bonded_ccw)
         gate_amt = np.minimum(np.uint8(2), np.where(es >= 2, es - np.uint8(1), np.uint8(0)))
-        gate_cw = act_gate & pick_cw & (ecw < E_MAX)
-        gate_ccw = act_gate & pick_ccw & (eccw < E_MAX)
-        gtx_cw = np.minimum(gate_amt, (E_MAX - ecw).astype(np.uint8))
-        gtx_ccw = np.minimum(gate_amt, (E_MAX - eccw).astype(np.uint8))
+        gate_cw = act_gate & pick_cw & (ecw < emax_cw)
+        gate_ccw = act_gate & pick_ccw & (eccw < emax_ccw)
+        gtx_cw = np.minimum(gate_amt, np.where(ecw < emax_cw, emax_cw - ecw, np.uint8(0)))
+        gtx_ccw = np.minimum(gate_amt, np.where(eccw < emax_ccw, emax_ccw - eccw, np.uint8(0)))
         es = np.where(gate_cw, es - gtx_cw, es)
         ecw = np.where(gate_cw, ecw + gtx_cw, ecw)
         mecw = np.where(gate_cw, cw_dir | np.uint8(4), mecw)
@@ -730,6 +784,7 @@ def step_lattice(
             s = (rot + k) & 3
             ms = _gather_slot(m, s)
             bs = _gather_slot(bo, s)
+            es = _gather_slot(en, s)
             mes = _gather_slot(me, s)
 
             u_dec = rng.next_f32()
@@ -737,8 +792,10 @@ def step_lattice(
             p_dec = p_decay_base * dec_mult
             do_dec = (ms >= 2) & (bs == 0) & (u_dec < p_dec)
             ms = np.where(do_dec, np.uint8(RAW_NUTRIENT), ms)
+            es = np.where(do_dec, np.minimum(es, np.uint8(E_MAX_STD)), es)
             mes = np.where(do_dec, np.uint8(0), mes)
             _scatter_slot(m, s, ms)
+            _scatter_slot(en, s, es)
             _scatter_slot(me, s, mes)
 
     # ------------------------------------------------------------------

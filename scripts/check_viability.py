@@ -21,6 +21,7 @@ from src.tclg_cpu import (
     CLEAVE,
     HARV,
     RAW_NUTRIENT,
+    STORE,
     SYNTH,
     WIRE,
     LatticeState,
@@ -200,6 +201,64 @@ def main() -> None:
     assert eaten >= 20, f"Dark predator failed to digest prey: eaten={eaten}"
     assert peak_pred >= 6, f"Dark predator failed to grow predator monomers in darkness: {peak_pred}"
     print(f"DARK PREDATOR VIABILITY PASSED: digested {eaten} prey monomers and grew predator cells 3 -> {peak_pred} in 100% darkness!")
+
+    # --- 4. STORE Night-Survival Advantage Test (day_period = 1200, bg_inflow_ratio = 0.0) ---
+    print("\n=== STORE Night-Survival Test (day_period=1200, E_max_std=6 vs STORE E_max=15) ===")
+    s_batch, sh, sw = 8, 24, 24  # 0..3: HARV-STORE-SYNTH-BOND, 4..7: HARV-SYNTH-BOND (no STORE)
+    s_rng = np.random.default_rng(70707)
+    sm = np.zeros((s_batch, sh, sw), dtype=np.uint8)
+    sm[s_rng.random((s_batch, sh, sw)) < 0.55] = RAW_NUTRIENT
+    sb = np.zeros((s_batch, sh, sw), dtype=np.uint8)
+    se = np.zeros((s_batch, sh, sw), dtype=np.uint8)
+    sme = np.zeros((s_batch, sh, sw), dtype=np.uint8)
+
+    for b in range(4):
+        # HARV - STORE - SYNTH - BOND
+        sm[b, 12, 10] = HARV; sm[b, 12, 11] = STORE; sm[b, 12, 12] = SYNTH; sm[b, 12, 13] = BOND
+        sb[b, 12, 10] = BOND_E
+        sb[b, 12, 11] = BOND_W | BOND_E
+        sb[b, 12, 12] = BOND_W | BOND_E
+        sb[b, 12, 13] = BOND_W
+    for b in range(4, 8):
+        # HARV - SYNTH - BOND (no STORE)
+        sm[b, 12, 10] = HARV; sm[b, 12, 11] = SYNTH; sm[b, 12, 12] = BOND
+        sb[b, 12, 10] = BOND_E
+        sb[b, 12, 11] = BOND_W | BOND_E
+        sb[b, 12, 12] = BOND_W
+
+    s_state = LatticeState(sm, sb, se, sme, np.ones((sh, sw), dtype=np.float32), 0)
+    s_params = PhysicsParams(
+        temperature=0.002,
+        energy_inflow=0.9,
+        bg_inflow_ratio=0.0,
+        p_diss=0.04,
+        p_abiotic=0.0,
+        day_period=1200,  # 600 day, 600 night
+        affinity_bias=0.6,
+    )
+    night_e_with_store = []
+    night_e_no_store = []
+    night_mon_gain_store = 0
+    night_mon_gain_no = 0
+    for t in range(1, 1201):
+        prev_mon = np.sum(s_state.matter >= 2, axis=(1, 2))
+        step_lattice(s_state, s_params, seed=3333)
+        curr_mon = np.sum(s_state.matter >= 2, axis=(1, 2))
+        # Night phase: steps 601..1200 (after 150 steps into night, standard E_max=6 is depleted!)
+        if t >= 750:
+            night_e_with_store.append(float(np.mean(np.sum(s_state.energy[:4], axis=(1, 2)))))
+            night_e_no_store.append(float(np.mean(np.sum(s_state.energy[4:], axis=(1, 2)))))
+            night_mon_gain_store += int(np.sum(np.maximum(0, curr_mon[:4] - prev_mon[:4])))
+            night_mon_gain_no += int(np.sum(np.maximum(0, curr_mon[4:] - prev_mon[4:])))
+
+    mean_e_st = float(np.mean(night_e_with_store))
+    mean_e_no = float(np.mean(night_e_no_store))
+    print(
+        f"  Deep night (steps 750..1200): WITH STORE mean_E={mean_e_st:.2f}, night_synth_gains={night_mon_gain_store} | "
+        f"NO STORE mean_E={mean_e_no:.2f}, night_synth_gains={night_mon_gain_no}"
+    )
+    assert mean_e_st > mean_e_no, f"STORE failed to retain more nocturnal energy: {mean_e_st} <= {mean_e_no}"
+    print("STORE NIGHT-SURVIVAL ADVANTAGE PASSED!")
 
 
 if __name__ == "__main__":
