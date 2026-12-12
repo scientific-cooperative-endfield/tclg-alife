@@ -70,8 +70,8 @@ class PhysicsParams:
     affinity_bias: float = 0.4
     e_synth: int = 4
     e_bond: int = 3
-    e_cleave: int = 1
-    e_cleave_ret: int = 2
+    e_cleave: int = 2
+    e_cleave_ret: int = 1
     e_pump_m: int = 2
     e_pump_e: int = 1
     e_ctrl: int = 1
@@ -357,6 +357,7 @@ def step_lattice(
         # Draw fixed PRNG values for this slot
         u_err = rng.next_f32()
         r_err_type = rng.next_u32()
+        r_tmpl_pick = rng.next_u32()
 
         s_dir = mes & np.uint8(3)
         s_flag = (mes >> np.uint8(2)) & np.uint8(3)
@@ -420,27 +421,43 @@ def step_lattice(
         es = np.where(need_ccw, es - st_amt, es)
         eccw = np.where(need_ccw, np.minimum(E_MAX, eccw.astype(np.int16) + st_amt).astype(np.uint8), eccw)
 
-        # --- SYNTH (7): template-directed transmutation of RAW_NUTRIENT ---
+        # --- SYNTH (7): allosteric template-directed transmutation of RAW_NUTRIENT ---
         act_synth = (ms == SYNTH) & (es >= params.e_synth)
-        # Find a RAW_NUTRIENT among (cw, ccw, diag) and a template (>= 2) among the remaining two
         nut_cw = mcw == RAW_NUTRIENT
         nut_ccw = (~nut_cw) & (mccw == RAW_NUTRIENT)
         nut_diag = (~nut_cw) & (~nut_ccw) & (mdiag == RAW_NUTRIENT)
         has_nut = nut_cw | nut_ccw | nut_diag
 
-        # Pick template monomer (functional monomer >= 2 among the other 2 slots)
-        tmpl = np.zeros_like(ms)
-        # If nutrient is at cw, check ccw then diag
-        tmpl = np.where(nut_cw & (mccw >= 2), mccw, tmpl)
-        tmpl = np.where(nut_cw & (tmpl == 0) & (mdiag >= 2), mdiag, tmpl)
-        # If nutrient is at ccw, check cw then diag
-        tmpl = np.where(nut_ccw & (mcw >= 2), mcw, tmpl)
-        tmpl = np.where(nut_ccw & (tmpl == 0) & (mdiag >= 2), mdiag, tmpl)
-        # If nutrient is at diag, check cw then ccw
-        tmpl = np.where(nut_diag & (mcw >= 2), mcw, tmpl)
-        tmpl = np.where(nut_diag & (tmpl == 0) & (mccw >= 2), mccw, tmpl)
+        # Remaining two non-self slots (o1, o2)
+        o1 = np.where(nut_cw, mccw, mcw)
+        o2 = np.where(nut_diag, mccw, mdiag)
 
-        fire_synth = act_synth & has_nut & (tmpl >= 2)
+        # Build uniform candidate pool [c0, c1, c2]; self (SYNTH) included ONLY if bs != 0
+        c0 = np.zeros_like(ms)
+        c1 = np.zeros_like(ms)
+        c2 = np.zeros_like(ms)
+        n_cand = np.zeros_like(ms)
+
+        add1 = o1 >= 2
+        c0 = np.where(add1, o1, c0)
+        n_cand = np.where(add1, np.uint8(1), n_cand)
+
+        add2 = o2 >= 2
+        c0 = np.where(add2 & (n_cand == 0), o2, c0)
+        c1 = np.where(add2 & (n_cand == 1), o2, c1)
+        n_cand = np.where(add2, n_cand + np.uint8(1), n_cand)
+
+        add_self = bs != 0
+        c0 = np.where(add_self & (n_cand == 0), np.uint8(SYNTH), c0)
+        c1 = np.where(add_self & (n_cand == 1), np.uint8(SYNTH), c1)
+        c2 = np.where(add_self & (n_cand == 2), np.uint8(SYNTH), c2)
+        n_cand = np.where(add_self, n_cand + np.uint8(1), n_cand)
+
+        safe_n = np.where(n_cand > 0, n_cand, np.uint8(1)).astype(np.uint32)
+        pick_idx = (r_tmpl_pick % safe_n).astype(np.uint8)
+        tmpl = np.where(pick_idx == 0, c0, np.where(pick_idx == 1, c1, c2))
+
+        fire_synth = act_synth & has_nut & (n_cand > 0)
         err_type = ((r_err_type % np.uint32(NUM_MONOMER_TYPES)) + np.uint32(2)).astype(np.uint8)
         prod = np.where(u_err < p_copy_err, err_type, tmpl)
 
@@ -452,16 +469,19 @@ def step_lattice(
         mdiag = np.where(fire_synth & nut_diag, prod, mdiag)
         mediag = np.where(fire_synth & nut_diag, np.uint8(0), mediag)
 
-        # --- BOND (8): form symmetric covalent bond on an internal edge ---
-        act_bond = (ms == BOND) & (es >= params.e_bond)
-        # Check the 4 internal edges in local frame:
-        # e0: (s, cw), e1: (s, ccw), e2: (cw, diag), e3: (ccw, diag)
-        # Edge (cw, diag): cw->diag has dir ccw_dir (same as s->ccw), diag->cw has dir (s & 3)
+        # --- BOND (8): form symmetric covalent bond on an internal edge (no solid 2x2 brick) ---
         cw_diag_bit_cw = ccw_self_bit
         cw_diag_bit_diag = ccw_nbr_bit
-        # Edge (ccw, diag): ccw->diag has dir cw_dir, diag->ccw has dir (s+3)&3
         ccw_diag_bit_ccw = cw_self_bit
         ccw_diag_bit_diag = cw_nbr_bit
+
+        n_int_bonds = (
+            bonded_cw.astype(np.uint8)
+            + bonded_ccw.astype(np.uint8)
+            + ((bcw & cw_diag_bit_cw) != 0).astype(np.uint8)
+            + ((bccw & ccw_diag_bit_ccw) != 0).astype(np.uint8)
+        )
+        act_bond = (ms == BOND) & (es >= params.e_bond) & (n_int_bonds < 3)
 
         val_s = POPCOUNT4[bs] < V_MAX[ms]
         val_cw = POPCOUNT4[bcw] < V_MAX[mcw]
@@ -652,7 +672,7 @@ def step_lattice(
             u_brk = rng.next_f32()
             is_bonded = (bu & u_bit) != 0
             stab = np.where(
-                (mu == ANCHOR) | (mv == ANCHOR) | ((mu == MEMB) & (mv == MEMB)),
+                (mu == MEMB) & (mv == MEMB),
                 np.float32(0.5),
                 np.float32(1.0),
             )
@@ -782,7 +802,7 @@ def step_lattice(
             is_piv_cw = bu == cw_self_bit
             is_piv_ccw = bu == ccw_self_bit
             is_kink = bu == (cw_self_bit | ccw_self_bit)
-            p_pm = np.where((mu == MEMB) | (mu == ANCHOR), p_poly_base * memb_mult, p_poly_base)
+            p_pm = np.where(mu == MEMB, p_poly_base * memb_mult, p_poly_base)
             do_move = (~moved) & (mv == VACUUM) & (is_piv_cw | is_piv_ccw | is_kink) & (u_pm < p_pm)
 
             do_piv_cw = do_move & is_piv_cw

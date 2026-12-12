@@ -307,6 +307,7 @@ if cuda is not None:
 
             rng_s, u_err = _rng_next_f32(rng_s)
             rng_s, r_err_type = _rng_next_u32(rng_s)
+            rng_s, r_tmpl_pick = _rng_next_u32(rng_s)
 
             s_dir = mes & uint8(3)
             s_flag = (mes >> uint8(2)) & uint8(3)
@@ -374,48 +375,74 @@ if cuda is not None:
             elif ms == uint8(SYNTH):
                 if es >= e_synth:
                     nut_slot = int32(-1)
-                    tmpl = uint8(0)
+                    o1 = uint8(0)
+                    o2 = uint8(0)
                     if mcw == uint8(RAW_NUTRIENT):
                         nut_slot = int32(0)
-                        if mccw >= uint8(2):
-                            tmpl = mccw
-                        elif mdiag >= uint8(2):
-                            tmpl = mdiag
+                        o1 = mccw
+                        o2 = mdiag
                     elif mccw == uint8(RAW_NUTRIENT):
                         nut_slot = int32(1)
-                        if mcw >= uint8(2):
-                            tmpl = mcw
-                        elif mdiag >= uint8(2):
-                            tmpl = mdiag
+                        o1 = mcw
+                        o2 = mdiag
                     elif mdiag == uint8(RAW_NUTRIENT):
                         nut_slot = int32(2)
-                        if mcw >= uint8(2):
-                            tmpl = mcw
-                        elif mccw >= uint8(2):
-                            tmpl = mccw
+                        o1 = mcw
+                        o2 = mccw
 
-                    if nut_slot >= 0 and tmpl >= uint8(2):
-                        is_copy_err = u_err < p_copy_err
-                        if is_copy_err:
-                            prod = uint8((r_err_type % uint32(NUM_MONOMER_TYPES)) + uint32(2))
-                        else:
-                            prod = tmpl
-                        es = uint8(es - e_synth)
-                        if nut_slot == 0:
-                            mcw = prod
-                            mecw = uint8(0)
-                        elif nut_slot == 1:
-                            mccw = prod
-                            meccw = uint8(0)
-                        else:
-                            mdiag = prod
-                            mediag = uint8(0)
-                        cuda.atomic.add(flux_counts, b * 5 + 0, 1)
-                        if prod == uint8(SYNTH):
-                            if is_copy_err:
-                                cuda.atomic.add(flux_counts, b * 5 + 4, 1)
+                    if nut_slot >= 0:
+                        c0 = uint8(0)
+                        c1 = uint8(0)
+                        c2 = uint8(0)
+                        n_cand = uint32(0)
+                        if o1 >= uint8(2):
+                            c0 = o1
+                            n_cand = uint32(1)
+                        if o2 >= uint8(2):
+                            if n_cand == uint32(0):
+                                c0 = o2
                             else:
-                                cuda.atomic.add(flux_counts, b * 5 + 3, 1)
+                                c1 = o2
+                            n_cand = uint32(n_cand + uint32(1))
+                        if bs != uint8(0):
+                            if n_cand == uint32(0):
+                                c0 = uint8(SYNTH)
+                            elif n_cand == uint32(1):
+                                c1 = uint8(SYNTH)
+                            else:
+                                c2 = uint8(SYNTH)
+                            n_cand = uint32(n_cand + uint32(1))
+
+                        if n_cand > uint32(0):
+                            pidx = r_tmpl_pick % n_cand
+                            if pidx == uint32(0):
+                                tmpl = c0
+                            elif pidx == uint32(1):
+                                tmpl = c1
+                            else:
+                                tmpl = c2
+
+                            is_copy_err = u_err < p_copy_err
+                            if is_copy_err:
+                                prod = uint8((r_err_type % uint32(NUM_MONOMER_TYPES)) + uint32(2))
+                            else:
+                                prod = tmpl
+                            es = uint8(es - e_synth)
+                            if nut_slot == 0:
+                                mcw = prod
+                                mecw = uint8(0)
+                            elif nut_slot == 1:
+                                mccw = prod
+                                meccw = uint8(0)
+                            else:
+                                mdiag = prod
+                                mediag = uint8(0)
+                            cuda.atomic.add(flux_counts, b * 5 + 0, 1)
+                            if prod == uint8(SYNTH):
+                                if is_copy_err:
+                                    cuda.atomic.add(flux_counts, b * 5 + 4, 1)
+                                else:
+                                    cuda.atomic.add(flux_counts, b * 5 + 3, 1)
 
             elif ms == uint8(BOND):
                 if es >= e_bond:
@@ -424,31 +451,42 @@ if cuda is not None:
                     ccw_diag_bit_ccw = cw_self_bit
                     ccw_diag_bit_diag = cw_nbr_bit
 
-                    val_s = _popcount4(bs) < _v_max(ms)
-                    val_cw = _popcount4(bcw) < _v_max(mcw)
-                    val_ccw = _popcount4(bccw) < _v_max(mccw)
-                    val_diag = _popcount4(bdiag) < _v_max(mdiag)
+                    n_int_bonds = int32(0)
+                    if bonded_cw:
+                        n_int_bonds += 1
+                    if bonded_ccw:
+                        n_int_bonds += 1
+                    if (bcw & cw_diag_bit_cw) != uint8(0):
+                        n_int_bonds += 1
+                    if (bccw & ccw_diag_bit_ccw) != uint8(0):
+                        n_int_bonds += 1
 
-                    if mcw >= uint8(2) and mdiag >= uint8(2) and ((bcw & cw_diag_bit_cw) == uint8(0)) and val_cw and val_diag:
-                        es = uint8(es - e_bond)
-                        bcw = bcw | cw_diag_bit_cw
-                        bdiag = bdiag | cw_diag_bit_diag
-                        cuda.atomic.add(flux_counts, b * 5 + 1, 1)
-                    elif mccw >= uint8(2) and mdiag >= uint8(2) and ((bccw & ccw_diag_bit_ccw) == uint8(0)) and val_ccw and val_diag:
-                        es = uint8(es - e_bond)
-                        bccw = bccw | ccw_diag_bit_ccw
-                        bdiag = bdiag | ccw_diag_bit_diag
-                        cuda.atomic.add(flux_counts, b * 5 + 1, 1)
-                    elif mcw >= uint8(2) and (not bonded_cw) and val_s and val_cw:
-                        es = uint8(es - e_bond)
-                        bs = bs | cw_self_bit
-                        bcw = bcw | cw_nbr_bit
-                        cuda.atomic.add(flux_counts, b * 5 + 1, 1)
-                    elif mccw >= uint8(2) and (not bonded_ccw) and val_s and val_ccw:
-                        es = uint8(es - e_bond)
-                        bs = bs | ccw_self_bit
-                        bccw = bccw | ccw_nbr_bit
-                        cuda.atomic.add(flux_counts, b * 5 + 1, 1)
+                    if n_int_bonds < 3:
+                        val_s = _popcount4(bs) < _v_max(ms)
+                        val_cw = _popcount4(bcw) < _v_max(mcw)
+                        val_ccw = _popcount4(bccw) < _v_max(mccw)
+                        val_diag = _popcount4(bdiag) < _v_max(mdiag)
+
+                        if mcw >= uint8(2) and mdiag >= uint8(2) and ((bcw & cw_diag_bit_cw) == uint8(0)) and val_cw and val_diag:
+                            es = uint8(es - e_bond)
+                            bcw = bcw | cw_diag_bit_cw
+                            bdiag = bdiag | cw_diag_bit_diag
+                            cuda.atomic.add(flux_counts, b * 5 + 1, 1)
+                        elif mccw >= uint8(2) and mdiag >= uint8(2) and ((bccw & ccw_diag_bit_ccw) == uint8(0)) and val_ccw and val_diag:
+                            es = uint8(es - e_bond)
+                            bccw = bccw | ccw_diag_bit_ccw
+                            bdiag = bdiag | ccw_diag_bit_diag
+                            cuda.atomic.add(flux_counts, b * 5 + 1, 1)
+                        elif mcw >= uint8(2) and (not bonded_cw) and val_s and val_cw:
+                            es = uint8(es - e_bond)
+                            bs = bs | cw_self_bit
+                            bcw = bcw | cw_nbr_bit
+                            cuda.atomic.add(flux_counts, b * 5 + 1, 1)
+                        elif mccw >= uint8(2) and (not bonded_ccw) and val_s and val_ccw:
+                            es = uint8(es - e_bond)
+                            bs = bs | ccw_self_bit
+                            bccw = bccw | ccw_nbr_bit
+                            cuda.atomic.add(flux_counts, b * 5 + 1, 1)
 
             elif ms == uint8(CLEAVE):
                 if es >= e_cleave:
@@ -596,7 +634,7 @@ if cuda is not None:
                 if (bo[u_slot] & u_bit) != uint8(0):
                     mu = m[u_slot]
                     mv = m[v_slot]
-                    stab = float32(0.5) if (mu == uint8(ANCHOR) or mv == uint8(ANCHOR) or (mu == uint8(MEMB) and mv == uint8(MEMB))) else float32(1.0)
+                    stab = float32(0.5) if (mu == uint8(MEMB) and mv == uint8(MEMB)) else float32(1.0)
                     if u_brk < p_break_base * stab:
                         bo[u_slot] = bo[u_slot] & uint8(~u_bit)
                         bo[v_slot] = bo[v_slot] & uint8(~v_bit)
@@ -689,7 +727,7 @@ if cuda is not None:
                     is_kink = bu == (cw_self_bit | ccw_self_bit)
                     if is_piv_cw or is_piv_ccw or is_kink:
                         mu = m[u_s]
-                        p_pm = p_poly_base * memb_barrier if (mu == uint8(MEMB) or mu == uint8(ANCHOR)) else p_poly_base
+                        p_pm = p_poly_base * memb_barrier if (mu == uint8(MEMB)) else p_poly_base
                         if u_pm < p_pm:
                             # Swap (matter, energy, meta) between u_s and v_s
                             m[u_s] = uint8(VACUUM)

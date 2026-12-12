@@ -1,6 +1,6 @@
-# Thermo-Catalytic Lattice Gas (TCLG) — Physics Specification v1.0
+# Thermo-Catalytic Lattice Gas (TCLG) — Physics Specification v1.1
 
-This document defines the exact, self-contained mathematical transition rules for the **Thermo-Catalytic Lattice Gas (TCLG)** substrate. Both the reference CPU kernel (`src/tclg_cpu.py`) and the GPU kernel (`src/tclg_gpu.py`) MUST implement this specification identically.
+This document defines the exact, self-contained mathematical transition rules for the **Thermo-Catalytic Lattice Gas (TCLG) v1.1** substrate. Both the reference CPU kernel (`src/tclg_cpu.py`) and the GPU kernel (`src/tclg_gpu.py`) MUST implement this specification identically.
 
 ---
 
@@ -47,13 +47,13 @@ For a batch of $B$ independent worlds on an $H \times W$ toroidal lattice:
 | `0` | `VACUUM` | Empty | 0 | — | — | Empty lattice site |
 | `1` | `RAW_NUTRIENT` | Raw Mass | 0 | — | — | Inert raw material; cannot form covalent bonds |
 | `2` | `MEMB` | Structural | 2 | 0 | 0.5 | Hydrophobic barrier. When bonded (`bonds != 0`), reduces passive diffusion in the block by `memb_barrier` (default `0.05`) and resists thermal bond breaking (`0.5x` when bonded to `MEMB`). |
-| `3` | `ANCHOR` | Structural | 3 | 0 | 0.6 | Structural scaffold & branch hub. Halves thermal bond-breaking rate on incident bonds (`0.5x`) and doubles `affinity_bias` attraction weight for adjacent free particles. |
+| `3` | `ANCHOR` | Structural | 3 | 0 | 0.6 | Structural scaffold & branch hub (`V_max=3`). Standard `1.0x` thermal bond-breaking and `1.0x` Pivot/Kink mobility (no concrete gel bias); doubles `affinity_bias` attraction weight for adjacent free particles. |
 | `4` | `HARV` | Energy | 2 | 0 | 1.0 | Absorbs `+2` energy with prob `min(1, energy_inflow * E_field)`. In sub-phase 2, if `energy >= 3`, transfers `1` energy unit to a bonded neighbor in the block (preferring `meta.dir`), setting receiver `flag=1`. If no bonded neighbor is in the block, `energy >= 4`, and no bonded `MEMB` is in the block, transfers `1` energy via collisional contact to an adjacent matter cell ONLY if `matter >= 1` and `e_nbr < 3` (can charge `BOND` at `E_bond=3`, but cannot sustain `SYNTH` at `E_synth=4` without a covalent polymer). |
 | `5` | `WIRE` | Energy | 2 | 0 | 1.0 | Directional conductor. If `energy >= 2`, transfers `min(2, energy - 1)` energy to a bonded neighbor in the block, preferring `meta.dir` (avoiding immediate reversal when possible), updating receiver `meta.dir` to travel direction and `flag=1`. |
 | `6` | `STORE` | Energy | 2 | 0 | 1.0 | Energy capacitor. Experiences `0.5x` passive energy dissipation. In sub-phase 2, if `energy >= 2`, transfers `1..2` energy to a bonded catalytic/control neighbor (`matter >= 7`) whose energy is below `6`. |
-| `7` | `SYNTH` | Catalytic | 2 | `E_synth` (4) | 1.0 | Template-directed transmutator. If `energy >= E_synth` and block contains a `RAW_NUTRIENT` cell $u$ and a functional monomer template $v$ ($v \neq \text{self}$, `matter[v] >= 2`): deducts `E_synth`, sets `matter[u] = matter[v]` (with thermal copy error prob `p_copy_err(T)` producing uniform random `2..15`), `meta[u] = 0`. Does **not** form a bond. Because $v \neq \text{self}$, copying `SYNTH` itself requires a second `SYNTH` in the same $2\times 2$ block (e.g., a `SYNTH—SYNTH` pair or 4-monomer loop), preventing trivial 1-cell self-replication. |
-| `8` | `BOND` | Catalytic | 2 | `E_bond` (3) | 1.0 | Covalent ligase. If `energy >= E_bond` and block has an unbonded internal edge $(u, v)$ where `matter[u] >= 2`, `matter[v] >= 2`, `popcount(bonds[u]) < V_max[u]`, and `popcount(bonds[v]) < V_max[v]`: deducts `E_bond` and forms the symmetric covalent bond $(u, v)$. |
-| `9` | `CLEAVE` | Catalytic | 2 | `E_cleave` (1) | 1.0 | Covalent lyase / protease. If `energy >= E_cleave` and block has a bonded internal edge $(u, v)$ (prefers an edge not incident to `self`; cleaves an incident edge only if `flag == 2`): deducts `E_cleave`, breaks bond $(u, v)$ symmetrically, and adds `E_cleave_ret` (default `2`, capped at 15) to `self.energy`. Net cycle `BOND + CLEAVE` dissipates $E_{\text{bond}} + E_{\text{cleave}} - E_{\text{cleave\_ret}} = 2 > 0$. |
+| `7` | `SYNTH` | Catalytic | 2 | `E_synth` (4) | 1.0 | Allosteric template-directed transmutator. If `energy >= E_synth` and block contains a `RAW_NUTRIENT` cell $u$: builds a candidate template pool from the other two non-self functional monomers (`matter >= 2`) in the block; **only if `bonds[self] != 0`** (covalently bound into a polymer), `self` (`SYNTH`) is also added to the candidate pool with strictly equal (uniform) probability `1/n_cand`. Deducts `E_synth`, sets `matter[u]` to the uniformly chosen template (with thermal copy error prob `p_copy_err(T)` producing uniform random `2..15`), `meta[u] = 0`. Unbonded gas `SYNTH` (`bonds == 0`) strictly cannot self-replicate. |
+| `8` | `BOND` | Catalytic | 2 | `E_bond` (3) | 1.0 | Covalent ligase. If `energy >= E_bond`, the current $2\times 2$ block has `< 3` existing internal covalent bonds (prevents solid 2×2-brick crystallization while permitting 1D chains, branching, and hollow `MEMB` rings), and block has an unbonded internal edge $(u, v)$ where `matter[u] >= 2`, `matter[v] >= 2`, `popcount(bonds[u]) < V_max[u]`, and `popcount(bonds[v]) < V_max[v]`: deducts `E_bond` and forms the symmetric covalent bond $(u, v)$. |
+| `9` | `CLEAVE` | Catalytic | 2 | `E_cleave` (2) | 1.0 | Covalent lyase / protease. If `energy >= E_cleave` (`2`) and block has a bonded internal edge $(u, v)$ (prefers an edge not incident to `self`; cleaves an incident edge only if `flag == 2`): deducts `E_cleave` (`2`), breaks bond $(u, v)$ symmetrically, and adds `E_cleave_ret` (`1`, capped at 15) to `self.energy` (local net cost `-1`, global $\Delta\Phi = -3 < 0$, eliminating futile `BOND<->CLEAVE` cycling). |
 | `10` | `PUMP_M` | Catalytic | 2 | `E_pump_m` (2) | 1.0 | Active matter transporter. If `energy >= E_pump_m`, finds an internal edge $(u, v)$ of two unbonded cells (`bonds[u] == bonds[v] == 0`, `matter[u] != matter[v]`, preferring to move `RAW_NUTRIENT` along `meta.dir`), deducts `E_pump_m`, and swaps `(matter, energy, meta)` of $u, v$, bypassing `MEMB` diffusion barriers. |
 | `11` | `PUMP_E` | Catalytic | 2 | `E_pump_e` (1) | 1.0 | Active energy pump. If `energy >= E_pump_e + 2`, transfers `2` energy units to the adjacent cell in the block along `meta.dir` (or first neighbor in rotated order), even across an unbonded gap or into/through `MEMB`, dissipating `E_pump_e`. |
 | `12` | `IF_EQ` | Control | 2 | `E_ctrl` (1) | 1.0 | Chemical comparator. If `energy >= E_ctrl + 1`: checks whether any two of the other 3 cells in the block share the same `matter > 0`. If equal, deducts `E_ctrl` and forwards `1` energy to bonded neighbor along `meta.dir` with `flag=1`; else rotates `meta.dir = (dir + 1) % 4`, deducts `E_ctrl`, and forwards `1` energy with `flag=2`. |
@@ -73,15 +73,15 @@ Temperature $T \ge 0$ controls thermal noise. All probabilities are clamped to $
 | Energy inflow | `energy_inflow` | `0.25` | Peak harvesting rate at `E_field == 1.0` |
 | Background inflow ratio | `bg_inflow_ratio` | `0.15` | Weak abiotic energy absorption on non-`HARV` matter (`matter >= 1`) in hydrothermal core |
 | Passive dissipation | `p_diss` | `0.04` | Per-step probability of losing 1 energy unit (`0.5x` on `STORE`) |
-| Thermal bond breaking | `p_break` | `T` | Per-exposure probability of severing an internal bond (`0.5x` if incident to `ANCHOR` or between two `MEMB`). Effective per-step rate $\approx 0.5 \cdot p_{\text{break}}$. |
+| Thermal bond breaking | `p_break` | `T` | Per-exposure probability of severing an internal bond (`0.5x` strictly between two `MEMB` cells; `1.0x` for all others including `ANCHOR`). Effective per-step rate $\approx 0.5 \cdot p_{\text{break}}$. |
 | Thermal monomer decay | `p_decay` | `0.5 * T` | Per-step probability that an **unbonded** monomer (`bonds == 0`) decays to `RAW_NUTRIENT`, multiplied by $\alpha_m$. |
 | Thermal copy error | `p_copy_err` | `min(0.25, 0.5 * T)` | Probability that `SYNTH` produces a random monomer `2..15` instead of exact template copy. |
 | Abiotic synthesis | `p_abiotic` | `0.002` | Per-step probability that a `RAW_NUTRIENT` with `energy >= E_synth` spontaneously transmutes into a random monomer `2..15` (pays `E_synth`). |
 | Base diffusion rate | `p_diff` | `0.5` | Base orthogonal swap probability for eligible unbonded pairs (no diagonal swaps). |
-| Polymer thermal mobility | `p_poly_move` | `min(0.5, 8.0 * T)` | Per-block thermal probability of a Degree-1 Pivot or Degree-2 Kink Flip (multiplied by `memb_barrier` if moving `MEMB` or `ANCHOR`). |
-| Membrane barrier | `memb_barrier` | `0.05` | Multiplier on `p_diff` when the $2\times 2$ block contains any bonded `MEMB`. |
+| Polymer thermal mobility | `p_poly_move` | `min(0.5, 8.0 * T)` | Per-block thermal probability of a Degree-1 Pivot or Degree-2 Kink Flip (multiplied by `memb_barrier` strictly if moving `MEMB`). |
+| Membrane barrier | `memb_barrier` | `0.05` | Multiplier on `p_diff` when the $2\times 2$ block contains any bonded `MEMB` (and on `p_poly_move` when moving `MEMB`). |
 | Affinity bias | `affinity_bias` | `0.4` | $\in [0.0, 1.0]$. Suppresses diffusion of free particles *away* from bonded polymers in the block by factor $(1 - 0.8 \cdot \text{affinity\_bias})$. |
-| Catalytic costs | `E_synth, E_bond, E_cleave, E_cleave_ret, E_pump_m, E_pump_e, E_ctrl` | `4, 3, 1, 2, 2, 1, 1` | Integer energy costs (`E_bond + E_cleave - E_cleave_ret = 2 > 0`). |
+| Catalytic costs | `E_synth, E_bond, E_cleave, E_cleave_ret, E_pump_m, E_pump_e, E_ctrl` | `4, 3, 2, 1, 2, 1, 1` | Integer energy costs (`CLEAVE` local net `-1`, global $\Delta\Phi = -3 < 0$). |
 
 ---
 
@@ -123,7 +123,7 @@ Within each independent $2\times 2$ block, draw `rot = rng_u32() & 3`:
    - Process slots `i = (k + rot) & 3` for `k = 0..3`: if `matter[i] >= 2` and `bonds[i] == 0`, decay to `RAW_NUTRIENT` (`1`) with probability $p_{\text{decay}} \cdot \alpha_m$.
 4. **Sub-phase 4 (Passive Orthogonal Diffusion, Affinity Bias & Polymer Thermal Mobility):**
    - **4a. Unbonded Orthogonal Swaps:** Draw `axis = rng_u32() & 1`: if `0`, evaluate horizontal edges `(0, 1)` and `(3, 2)`; if `1`, evaluate vertical edges `(0, 3)` and `(1, 2)`. Strictly orthogonal N/E/S/W swaps only (zero diagonal tunneling across 1-cell `MEMB` walls). Only swap unbonded pairs (`bonds[u] == 0` and `bonds[v] == 0`), applying `memb_barrier` and `affinity_bias`.
-   - **4b. Polymer Thermal Mobility (strictly inside $2\times 2$ block, preserving all external bonds, mass, energy, and bond count):** Evaluate corners `U = (rot + k) & 3` for `k = 0..3` (at most one move per block per step), with `V = (U + 2) & 3` (opposite corner) required to be `VACUUM` (`matter[V] == 0`, `bonds[V] == 0`), probability `p_poly_move(T)` (multiplied by `memb_barrier` if `matter[U] in {MEMB, ANCHOR}`):
+   - **4b. Polymer Thermal Mobility (strictly inside $2\times 2$ block, preserving all external bonds, mass, energy, and bond count):** Evaluate corners `U = (rot + k) & 3` for `k = 0..3` (at most one move per block per step), with `V = (U + 2) & 3` (opposite corner) required to be `VACUUM` (`matter[V] == 0`, `bonds[V] == 0`), probability `p_poly_move(T)` (multiplied by `memb_barrier` strictly if `matter[U] == MEMB`):
      - **Degree-1 Pivot:** If `bonds[U]` has popcount 1 pointing to an orthogonal neighbor `P` inside the block (`cw` or `ccw`), swap `(matter, energy, meta)` between `U` and `V` and redirect bond `P—U` to `P—V`.
      - **Degree-2 Kink Flip:** If `bonds[U]` has popcount 2 pointing to both orthogonal neighbors `P1 = cw` and `P2 = ccw` inside the block, swap `(matter, energy, meta)` between `U` and `V` and redirect bonds `P1—U—P2` to `P1—V—P2`.
 
@@ -136,7 +136,7 @@ $$\Phi(t) = \sum_{b, y, x} \text{energy}[b, y, x] + 2 \cdot N_{\text{bonds}}(t)$
 When `energy_inflow = 0`:
 - No energy enters from `E_field`.
 - `BOND` reduces `energy` by $E_{\text{bond}} = 3$ and increases $2 N_{\text{bonds}}$ by $+2$, so $\Delta \Phi = -1 < 0$.
-- `CLEAVE` changes `energy` by $E_{\text{cleave\_ret}} - E_{\text{cleave}} = +1$ and reduces $2 N_{\text{bonds}}$ by $-2$, so $\Delta \Phi = -1 < 0$.
+- `CLEAVE` changes `energy` by $E_{\text{cleave\_ret}} - E_{\text{cleave}} = -1$ and reduces $2 N_{\text{bonds}}$ by $-2$, so $\Delta \Phi = -3 < 0$.
 - `PUMP_E` dissipates $E_{\text{pump\_e}} = 1$ and transfers $2$ units from its own balance ($\Delta E = -1, \Delta N_{\text{bonds}} = 0 \implies \Delta \Phi = -1 < 0$).
 - All other catalytic, control, diffusion, and polymer-move operations satisfy $\Delta \Phi \le 0$.
 - Passive dissipation ($p_{\text{diss}} > 0$) and thermal bond breaking ($p_{\text{break}} > 0$) strictly decrease $\Phi(t)$ in expectation at an exponential rate.
@@ -146,17 +146,14 @@ Therefore, at `energy_inflow = 0` and $T > 0, p_{\text{diss}} > 0$, the lattice 
 
 ---
 
-## 7. Minimal Theoretical Autocatalytic Structure (Reachability Baseline)
+## 7. Minimal Theoretical Autocatalytic Structure (Reachability Baseline, v1.1)
 
-Because `SYNTH` enforces template exclusion ($v \neq \text{self}$) and collisional `HARV` transfer is capped at `e_nbr < 3`, a single monomer cannot self-replicate. The minimal theoretical autocatalytic motif requires **4 monomers** in a bonded cluster:
+With allosteric `SYNTH` (self-copying permitted with uniform template weight ONLY when `bonds[self] != 0`) and collisional `HARV` transfer capped at `e_nbr < 3`, unbonded gas `HARV + SYNTH` strictly cannot replicate `SYNTH`. The minimal theoretical autocatalytic motif is a **3-monomer bonded chain**:
 
 ```text
-HARV — SYNTH
-  |      |
-BOND — SYNTH
+HARV — SYNTH — BOND
 ```
-*(A 2×2 bonded ring or 4-monomer chain `HARV — SYNTH — SYNTH — BOND`)*:
-1. `HARV` harvests energy from `E_field` and feeds bonded `SYNTH` (reaching `energy >= 4`) and `BOND` (reaching `energy >= 3`).
-2. Each `SYNTH` can copy `HARV`, `BOND`, and the *other* `SYNTH` from diffusing `RAW_NUTRIENT` into free monomers around the cluster.
-3. `BOND` ligates adjacent newly synthesized monomers into daughter chains/clusters; polymer thermal mobility (Pivot/Kink) and occasional thermal bond cleavage separate daughter complexes into the surrounding nutrient field.
-4. Verified independently (outside the simulation engine) by `scripts/check_viability.py` with `p_abiotic = 0.0`.
+1. `HARV` harvests energy from `E_field` and feeds bonded `SYNTH` (`energy >= 4`) and `BOND` (`energy >= 3`).
+2. Because `bonds[SYNTH] != 0`, `SYNTH` copies `HARV`, `BOND`, and `SYNTH` with equal uniform probability from diffusing `RAW_NUTRIENT`.
+3. `BOND` ligates newly synthesized monomers into fertile daughter chains (prevented from forming solid 2×2 bricks by the `< 3` internal-bond rule).
+4. Verified independently (both positive 3-mer control and negative unbonded gas control at `p_abiotic = 0.0`) by `scripts/check_viability.py`.
