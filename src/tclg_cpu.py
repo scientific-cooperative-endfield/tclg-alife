@@ -41,6 +41,11 @@ E_MAX = 15
 E_MAX_STD = 6
 E_MAX_STORE = 15
 
+# Meta bitmasks (v1.4 H-Bond Registry)
+META_LOW_MASK = np.uint8(0x0F)    # dir (0..1) | flag (2..3)
+META_NASCENT_BIT = np.uint8(0x10) # bit 4
+META_HBOND_MASK = np.uint8(0x70)  # nascent (4) | pair_dir (5..6)
+
 # Margolus 2x2 offsets cycling over t % 4
 MARGOLUS_OFFSETS = ((0, 0), (1, 1), (1, 0), (0, 1))
 
@@ -77,6 +82,9 @@ class PhysicsParams:
     day_period: int = 0
     light_width_frac: float = 0.30
     n_light_bands: int = 1
+    light_drift_period: int = 0
+    template_mode: int = 0
+    p_unzip: float = 0.02
     affinity_bias: float = 0.4
     e_synth: int = 4
     e_bond: int = 3
@@ -307,10 +315,15 @@ def step_lattice(
     bo = _pack_blocks(state.bonds, oy, ox)
     en = _pack_blocks(state.energy, oy, ox)
     me = _pack_blocks(state.meta, oy, ox)
-    if state.e_field.ndim == 2:
-        ef = np.broadcast_to(_pack_field_blocks(state.e_field, oy, ox), (4, b_size, bh, bw))
+    ef_src = state.e_field
+    if params.light_drift_period > 0:
+        drift = (t // params.light_drift_period) % w
+        if drift != 0:
+            ef_src = np.roll(ef_src, shift=drift, axis=-1)
+    if ef_src.ndim == 2:
+        ef = np.broadcast_to(_pack_field_blocks(ef_src, oy, ox), (4, b_size, bh, bw))
     else:
-        ef = _pack_blocks(state.e_field, oy, ox)
+        ef = _pack_blocks(ef_src, oy, ox)
 
     rng = _BlockPRNG(seed=seed, batch=b_size, bh=bh, bw=bw, step=t)
     rot = (rng.next_u32() & np.uint32(3)).astype(np.int64)
@@ -438,9 +451,9 @@ def step_lattice(
         harv_ccw = act_harv & pick_ccw & (eccw < emax_ccw)
         es = np.where(harv_cw | harv_ccw, es - np.uint8(1), es)
         ecw = np.where(harv_cw, ecw + np.uint8(1), ecw)
-        mecw = np.where(harv_cw, (cw_dir | np.uint8(4)), mecw)
+        mecw = np.where(harv_cw, (mecw & META_HBOND_MASK) | (cw_dir | np.uint8(4)), mecw)
         eccw = np.where(harv_ccw, eccw + np.uint8(1), eccw)
-        meccw = np.where(harv_ccw, (ccw_dir | np.uint8(4)), meccw)
+        meccw = np.where(harv_ccw, (meccw & META_HBOND_MASK) | (ccw_dir | np.uint8(4)), meccw)
 
         # Collisional transfer from high-energy HARV when not bonded inside block (blocked by bonded MEMB).
         # Capped at e_nbr < 3 so unbonded gas can ignite BOND (3) but cannot sustain SYNTH (4).
@@ -474,10 +487,10 @@ def step_lattice(
         tx_ccw = np.minimum(wire_amt, np.where(eccw < emax_ccw, emax_ccw - eccw, np.uint8(0)))
         es = np.where(wire_cw, es - tx_cw, es)
         ecw = np.where(wire_cw, ecw + tx_cw, ecw)
-        mecw = np.where(wire_cw, (cw_dir | np.uint8(4)), mecw)
+        mecw = np.where(wire_cw, (mecw & META_HBOND_MASK) | (cw_dir | np.uint8(4)), mecw)
         es = np.where(wire_ccw, es - tx_ccw, es)
         eccw = np.where(wire_ccw, eccw + tx_ccw, eccw)
-        meccw = np.where(wire_ccw, (ccw_dir | np.uint8(4)), meccw)
+        meccw = np.where(wire_ccw, (meccw & META_HBOND_MASK) | (ccw_dir | np.uint8(4)), meccw)
 
         # --- STORE (6): supply min(2, e-1, E_max(dst)-e_dst) to bonded catalytic/control neighbor ---
         act_store = (ms == STORE) & (es >= 2)
@@ -491,55 +504,122 @@ def step_lattice(
         es = np.where(need_ccw, es - st_tx_ccw, es)
         eccw = np.where(need_ccw, eccw + st_tx_ccw, eccw)
 
-        # --- SYNTH (7): allosteric template-directed transmutation of RAW_NUTRIENT ---
+        # --- SYNTH (7): allosteric / stereochemical template-directed transmutation of RAW_NUTRIENT ---
         act_synth = (ms == SYNTH) & (es >= params.e_synth)
         nut_cw = mcw == RAW_NUTRIENT
         nut_ccw = (~nut_cw) & (mccw == RAW_NUTRIENT)
         nut_diag = (~nut_cw) & (~nut_ccw) & (mdiag == RAW_NUTRIENT)
         has_nut = nut_cw | nut_ccw | nut_diag
 
-        # Remaining two non-self slots (o1, o2)
-        o1 = np.where(nut_cw, mccw, mcw)
-        o2 = np.where(nut_diag, mccw, mdiag)
-
-        # Build uniform candidate pool [c0, c1, c2]; self (SYNTH) included ONLY if bs != 0
-        c0 = np.zeros_like(ms)
-        c1 = np.zeros_like(ms)
-        c2 = np.zeros_like(ms)
-        n_cand = np.zeros_like(ms)
-
-        add1 = o1 >= 2
-        c0 = np.where(add1, o1, c0)
-        n_cand = np.where(add1, np.uint8(1), n_cand)
-
-        add2 = o2 >= 2
-        c0 = np.where(add2 & (n_cand == 0), o2, c0)
-        c1 = np.where(add2 & (n_cand == 1), o2, c1)
-        n_cand = np.where(add2, n_cand + np.uint8(1), n_cand)
-
-        add_self = bs != 0
-        c0 = np.where(add_self & (n_cand == 0), np.uint8(SYNTH), c0)
-        c1 = np.where(add_self & (n_cand == 1), np.uint8(SYNTH), c1)
-        c2 = np.where(add_self & (n_cand == 2), np.uint8(SYNTH), c2)
-        n_cand = np.where(add_self, n_cand + np.uint8(1), n_cand)
-
-        safe_n = np.where(n_cand > 0, n_cand, np.uint8(1)).astype(np.uint32)
-        pick_idx = (r_tmpl_pick % safe_n).astype(np.uint8)
-        tmpl = np.where(pick_idx == 0, c0, np.where(pick_idx == 1, c1, c2))
-
-        fire_synth = act_synth & has_nut & (n_cand > 0)
         err_type = ((r_err_type % np.uint32(NUM_MONOMER_TYPES)) + np.uint32(2)).astype(np.uint8)
-        prod = np.where(u_err < p_copy_err, err_type, tmpl)
 
-        es = np.where(fire_synth, es - np.uint8(params.e_synth), es)
-        mcw = np.where(fire_synth & nut_cw, prod, mcw)
-        mecw = np.where(fire_synth & nut_cw, np.uint8(0), mecw)
-        mccw = np.where(fire_synth & nut_ccw, prod, mccw)
-        meccw = np.where(fire_synth & nut_ccw, np.uint8(0), meccw)
-        mdiag = np.where(fire_synth & nut_diag, prod, mdiag)
-        mediag = np.where(fire_synth & nut_diag, np.uint8(0), mediag)
+        if params.template_mode == 1:
+            # Orthogonal mature templates inside the 2x2 block:
+            # Priority 1 (Trans-template): orthogonal bonded mature neighbor T != self
+            s_mat = (ms >= 2) & ((mes & META_NASCENT_BIT) == 0) & (bs != 0)
+            cw_mat = (mcw >= 2) & ((mecw & META_NASCENT_BIT) == 0) & (bcw != 0)
+            ccw_mat = (mccw >= 2) & ((meccw & META_NASCENT_BIT) == 0) & (bccw != 0)
+            diag_mat = (mdiag >= 2) & ((mediag & META_NASCENT_BIT) == 0) & (bdiag != 0)
 
-        # --- BOND (8): form symmetric covalent bond on an internal edge (no solid 2x2 brick) ---
+            r_diag_p1 = (mdiag == RAW_NUTRIENT) & (cw_mat | ccw_mat)
+            r_cw_p1 = (mcw == RAW_NUTRIENT) & diag_mat
+            r_ccw_p1 = (mccw == RAW_NUTRIENT) & diag_mat
+
+            r_cw_p2 = (mcw == RAW_NUTRIENT) & s_mat
+            r_ccw_p2 = (mccw == RAW_NUTRIENT) & s_mat
+
+            # Pick R with Priority 1 (diag -> cw -> ccw), else Priority 2 (cw -> ccw)
+            t_pick_diag = act_synth & (bs != 0) & r_diag_p1
+            t_pick_cw1 = act_synth & (bs != 0) & (~t_pick_diag) & r_cw_p1
+            t_pick_ccw1 = act_synth & (bs != 0) & (~t_pick_diag) & (~t_pick_cw1) & r_ccw_p1
+            t_pick_cw2 = act_synth & (bs != 0) & (~t_pick_diag) & (~t_pick_cw1) & (~t_pick_ccw1) & r_cw_p2
+            t_pick_ccw2 = act_synth & (bs != 0) & (~t_pick_diag) & (~t_pick_cw1) & (~t_pick_ccw1) & (~t_pick_cw2) & r_ccw_p2
+            fire_tmpl = t_pick_diag | t_pick_cw1 | t_pick_ccw1 | t_pick_cw2 | t_pick_ccw2
+
+            # For diag with both cw_mat and ccw_mat, pick uniformly via r_tmpl_pick & 1
+            diag_use_cw = cw_mat & ((~ccw_mat) | ((r_tmpl_pick & np.uint32(1)) == 0))
+            tmpl_t = np.zeros_like(ms)
+            pdir_t = np.zeros_like(ms)
+            # diag -> cw: dir = s & 3; diag -> ccw: dir = (s + 3) & 3
+            tmpl_t = np.where(t_pick_diag, np.where(diag_use_cw, mcw, mccw), tmpl_t)
+            pdir_t = np.where(t_pick_diag, np.where(diag_use_cw, (s & 3).astype(np.uint8), ((s + 3) & 3).astype(np.uint8)), pdir_t)
+            # cw -> diag: dir = ccw_dir
+            tmpl_t = np.where(t_pick_cw1, mdiag, tmpl_t)
+            pdir_t = np.where(t_pick_cw1, ccw_dir, pdir_t)
+            # ccw -> diag: dir = cw_dir
+            tmpl_t = np.where(t_pick_ccw1, mdiag, tmpl_t)
+            pdir_t = np.where(t_pick_ccw1, cw_dir, pdir_t)
+            # cw -> self: dir = (s + 3) & 3
+            tmpl_t = np.where(t_pick_cw2, ms, tmpl_t)
+            pdir_t = np.where(t_pick_cw2, ((s + 3) & 3).astype(np.uint8), pdir_t)
+            # ccw -> self: dir = s & 3
+            tmpl_t = np.where(t_pick_ccw2, ms, tmpl_t)
+            pdir_t = np.where(t_pick_ccw2, (s & 3).astype(np.uint8), pdir_t)
+
+            prod_t = np.where(u_err < p_copy_err, err_type, tmpl_t)
+            nasc_me = (META_NASCENT_BIT | (pdir_t << np.uint8(5))).astype(np.uint8)
+
+            # Fallback to v1.3 uniform rule if no templated R was found
+            o1 = np.where(nut_cw, mccw, mcw)
+            o2 = np.where(nut_diag, mccw, mdiag)
+            c0 = np.zeros_like(ms); c1 = np.zeros_like(ms); c2 = np.zeros_like(ms); n_cand = np.zeros_like(ms)
+            add1 = o1 >= 2
+            c0 = np.where(add1, o1, c0); n_cand = np.where(add1, np.uint8(1), n_cand)
+            add2 = o2 >= 2
+            c0 = np.where(add2 & (n_cand == 0), o2, c0)
+            c1 = np.where(add2 & (n_cand == 1), o2, c1)
+            n_cand = np.where(add2, n_cand + np.uint8(1), n_cand)
+            add_self = bs != 0
+            c0 = np.where(add_self & (n_cand == 0), np.uint8(SYNTH), c0)
+            c1 = np.where(add_self & (n_cand == 1), np.uint8(SYNTH), c1)
+            c2 = np.where(add_self & (n_cand == 2), np.uint8(SYNTH), c2)
+            n_cand = np.where(add_self, n_cand + np.uint8(1), n_cand)
+            safe_n = np.where(n_cand > 0, n_cand, np.uint8(1)).astype(np.uint32)
+            pick_idx = (r_tmpl_pick % safe_n).astype(np.uint8)
+            tmpl_fb = np.where(pick_idx == 0, c0, np.where(pick_idx == 1, c1, c2))
+            prod_fb = np.where(u_err < p_copy_err, err_type, tmpl_fb)
+            fire_fb = act_synth & (~fire_tmpl) & has_nut & (n_cand > 0)
+
+            es = np.where(fire_tmpl | fire_fb, es - np.uint8(params.e_synth), es)
+            t_cw = t_pick_cw1 | t_pick_cw2
+            t_ccw = t_pick_ccw1 | t_pick_ccw2
+            mcw = np.where(t_cw, prod_t, np.where(fire_fb & nut_cw, prod_fb, mcw))
+            mecw = np.where(t_cw, nasc_me, np.where(fire_fb & nut_cw, np.uint8(0), mecw))
+            mccw = np.where(t_ccw, prod_t, np.where(fire_fb & nut_ccw, prod_fb, mccw))
+            meccw = np.where(t_ccw, nasc_me, np.where(fire_fb & nut_ccw, np.uint8(0), meccw))
+            mdiag = np.where(t_pick_diag, prod_t, np.where(fire_fb & nut_diag, prod_fb, mdiag))
+            mediag = np.where(t_pick_diag, nasc_me, np.where(fire_fb & nut_diag, np.uint8(0), mediag))
+        else:
+            # Exact v1.3 uniform candidate rule
+            o1 = np.where(nut_cw, mccw, mcw)
+            o2 = np.where(nut_diag, mccw, mdiag)
+            c0 = np.zeros_like(ms); c1 = np.zeros_like(ms); c2 = np.zeros_like(ms); n_cand = np.zeros_like(ms)
+            add1 = o1 >= 2
+            c0 = np.where(add1, o1, c0); n_cand = np.where(add1, np.uint8(1), n_cand)
+            add2 = o2 >= 2
+            c0 = np.where(add2 & (n_cand == 0), o2, c0)
+            c1 = np.where(add2 & (n_cand == 1), o2, c1)
+            n_cand = np.where(add2, n_cand + np.uint8(1), n_cand)
+            add_self = bs != 0
+            c0 = np.where(add_self & (n_cand == 0), np.uint8(SYNTH), c0)
+            c1 = np.where(add_self & (n_cand == 1), np.uint8(SYNTH), c1)
+            c2 = np.where(add_self & (n_cand == 2), np.uint8(SYNTH), c2)
+            n_cand = np.where(add_self, n_cand + np.uint8(1), n_cand)
+            safe_n = np.where(n_cand > 0, n_cand, np.uint8(1)).astype(np.uint32)
+            pick_idx = (r_tmpl_pick % safe_n).astype(np.uint8)
+            tmpl = np.where(pick_idx == 0, c0, np.where(pick_idx == 1, c1, c2))
+            fire_synth = act_synth & has_nut & (n_cand > 0)
+            prod = np.where(u_err < p_copy_err, err_type, tmpl)
+
+            es = np.where(fire_synth, es - np.uint8(params.e_synth), es)
+            mcw = np.where(fire_synth & nut_cw, prod, mcw)
+            mecw = np.where(fire_synth & nut_cw, np.uint8(0), mecw)
+            mccw = np.where(fire_synth & nut_ccw, prod, mccw)
+            meccw = np.where(fire_synth & nut_ccw, np.uint8(0), meccw)
+            mdiag = np.where(fire_synth & nut_diag, prod, mdiag)
+            mediag = np.where(fire_synth & nut_diag, np.uint8(0), mediag)
+
+        # --- BOND (8): form symmetric covalent bond (no 2x2 brick; Anti-Crosslink & Templated Priority in v1.4) ---
         cw_diag_bit_cw = ccw_self_bit
         cw_diag_bit_diag = ccw_nbr_bit
         ccw_diag_bit_ccw = cw_self_bit
@@ -558,12 +638,68 @@ def step_lattice(
         val_ccw = POPCOUNT4[bccw] < V_MAX[mccw]
         val_diag = POPCOUNT4[bdiag] < V_MAX[mdiag]
 
-        # Prefer bonding two other cells (cw-diag or ccw-diag) so ligase can stitch templates,
-        # or self-cw / self-ccw if needed.
-        can_cd = act_bond & (mcw >= 2) & (mdiag >= 2) & ((bcw & cw_diag_bit_cw) == 0) & val_cw & val_diag
-        can_kd = act_bond & (~can_cd) & (mccw >= 2) & (mdiag >= 2) & ((bccw & ccw_diag_bit_ccw) == 0) & val_ccw & val_diag
-        can_sc = act_bond & (~can_cd) & (~can_kd) & (mcw >= 2) & (~bonded_cw) & val_s & val_cw
-        can_sk = act_bond & (~can_cd) & (~can_kd) & (~can_sc) & (mccw >= 2) & (~bonded_ccw) & val_s & val_ccw
+        ok_cd = act_bond & (mcw >= 2) & (mdiag >= 2) & ((bcw & cw_diag_bit_cw) == 0) & val_cw & val_diag
+        ok_kd = act_bond & (mccw >= 2) & (mdiag >= 2) & ((bccw & ccw_diag_bit_ccw) == 0) & val_ccw & val_diag
+        ok_sc = act_bond & (mcw >= 2) & (~bonded_cw) & val_s & val_cw
+        ok_sk = act_bond & (mccw >= 2) & (~bonded_ccw) & val_s & val_ccw
+
+        if params.template_mode == 1:
+            n_s = (mes & META_NASCENT_BIT) != 0; p_s = (mes >> np.uint8(5)) & np.uint8(3)
+            n_cw = (mecw & META_NASCENT_BIT) != 0; p_cw = (mecw >> np.uint8(5)) & np.uint8(3)
+            n_ccw = (meccw & META_NASCENT_BIT) != 0; p_ccw = (meccw >> np.uint8(5)) & np.uint8(3)
+            n_dg = (mediag & META_NASCENT_BIT) != 0; p_dg = (mediag >> np.uint8(5)) & np.uint8(3)
+
+            # Edge directions (A -> B, B -> A):
+            # cd: cw->diag = ccw_dir, diag->cw = s&3
+            d_cd = ccw_dir; d_dc = (s & 3).astype(np.uint8)
+            # kd: ccw->diag = cw_dir, diag->ccw = (s+3)&3
+            d_kd = cw_dir; d_dk = ((s + 3) & 3).astype(np.uint8)
+            # sc: s->cw = cw_dir, cw->s = (s+3)&3
+            d_sc = cw_dir; d_cs = ((s + 3) & 3).astype(np.uint8)
+            # sk: s->ccw = ccw_dir, ccw->s = s&3
+            d_sk = ccw_dir; d_ks = (s & 3).astype(np.uint8)
+
+            # Anti-Crosslink filter
+            ok_cd = ok_cd & (~((n_cw & (p_cw == d_cd)) | (n_dg & (p_dg == d_dc))))
+            ok_kd = ok_kd & (~((n_ccw & (p_ccw == d_kd)) | (n_dg & (p_dg == d_dk))))
+            ok_sc = ok_sc & (~((n_s & (p_s == d_sc)) | (n_cw & (p_cw == d_cs))))
+            ok_sk = ok_sk & (~((n_s & (p_s == d_sk)) | (n_ccw & (p_ccw == d_ks))))
+
+            # Priority 1: Templated daughter-strand ligation (perpendicular pair_dir)
+            def _is_tpair(na, pa, ba, nb, pb, bb, dab):
+                perp_a = (pa & np.uint8(1)) != (dab & np.uint8(1))
+                perp_b = (pb & np.uint8(1)) != (dab & np.uint8(1))
+                return (
+                    (na & nb & (pa == pb) & perp_a)
+                    | (na & perp_a & (bb != 0))
+                    | (nb & perp_b & (ba != 0))
+                )
+
+            t_cd = ok_cd & _is_tpair(n_cw, p_cw, bcw, n_dg, p_dg, bdiag, d_cd)
+            t_kd = ok_kd & _is_tpair(n_ccw, p_ccw, bccw, n_dg, p_dg, bdiag, d_kd)
+            t_sc = ok_sc & _is_tpair(n_s, p_s, bs, n_cw, p_cw, bcw, d_sc)
+            t_sk = ok_sk & _is_tpair(n_s, p_s, bs, n_ccw, p_ccw, bccw, d_sk)
+
+            p1_cd = t_cd
+            p1_kd = (~p1_cd) & t_kd
+            p1_sc = (~p1_cd) & (~p1_kd) & t_sc
+            p1_sk = (~p1_cd) & (~p1_kd) & (~p1_sc) & t_sk
+            has_p1 = p1_cd | p1_kd | p1_sc | p1_sk
+
+            p2_cd = (~has_p1) & ok_cd
+            p2_kd = (~has_p1) & (~p2_cd) & ok_kd
+            p2_sc = (~has_p1) & (~p2_cd) & (~p2_kd) & ok_sc
+            p2_sk = (~has_p1) & (~p2_cd) & (~p2_kd) & (~p2_sc) & ok_sk
+
+            can_cd = p1_cd | p2_cd
+            can_kd = p1_kd | p2_kd
+            can_sc = p1_sc | p2_sc
+            can_sk = p1_sk | p2_sk
+        else:
+            can_cd = ok_cd
+            can_kd = (~can_cd) & ok_kd
+            can_sc = (~can_cd) & (~can_kd) & ok_sc
+            can_sk = (~can_cd) & (~can_kd) & (~can_sc) & ok_sk
 
         fire_bond = can_cd | can_kd | can_sc | can_sk
         es = np.where(fire_bond, es - np.uint8(params.e_bond), es)
@@ -629,13 +765,12 @@ def step_lattice(
         clp_ccw = act_cl_push & pick_ccw & (eccw < emax_ccw)
         es = np.where(clp_cw | clp_ccw, es - np.uint8(1), es)
         ecw = np.where(clp_cw, ecw + np.uint8(1), ecw)
-        mecw = np.where(clp_cw, (cw_dir | np.uint8(4)), mecw)
+        mecw = np.where(clp_cw, (mecw & META_HBOND_MASK) | (cw_dir | np.uint8(4)), mecw)
         eccw = np.where(clp_ccw, eccw + np.uint8(1), eccw)
-        meccw = np.where(clp_ccw, (ccw_dir | np.uint8(4)), meccw)
+        meccw = np.where(clp_ccw, (meccw & META_HBOND_MASK) | (ccw_dir | np.uint8(4)), meccw)
 
-        # --- PUMP_M (10): actively swap two unbonded cells in block (bypassing MEMB) ---
+        # --- PUMP_M (10): actively swap two unbonded cells in block (bypassing MEMB; clears H-bond) ---
         act_pm = (ms == PUMP_M) & (es >= params.e_pump_m)
-        # Candidate pairs among non-self unbonded cells: (cw, diag) or (ccw, diag)
         pm_cd = act_pm & (bcw == 0) & (bdiag == 0) & (mcw != mdiag) & ((mcw == RAW_NUTRIENT) | (mdiag == RAW_NUTRIENT))
         pm_kd = act_pm & (~pm_cd) & (bccw == 0) & (bdiag == 0) & (mccw != mdiag) & ((mccw == RAW_NUTRIENT) | (mdiag == RAW_NUTRIENT))
         pm_any_cd = act_pm & (~pm_cd) & (~pm_kd) & (bcw == 0) & (bdiag == 0) & (mcw != mdiag)
@@ -643,21 +778,19 @@ def step_lattice(
         do_pm_kd = pm_kd
 
         es = np.where(do_pm_cd | do_pm_kd, es - np.uint8(params.e_pump_m), es)
-        # Swap (cw, diag)
         mcw_n = np.where(do_pm_cd, mdiag, mcw)
         mdiag_n = np.where(do_pm_cd, mcw, mdiag)
         ecw_n = np.where(do_pm_cd, ediag, ecw)
         ediag_n = np.where(do_pm_cd, ecw, ediag)
-        mecw_n = np.where(do_pm_cd, mediag, mecw)
-        mediag_n = np.where(do_pm_cd, mecw, mediag)
+        mecw_n = np.where(do_pm_cd, mediag & META_LOW_MASK, mecw)
+        mediag_n = np.where(do_pm_cd, mecw & META_LOW_MASK, mediag)
         mcw, mdiag, ecw, ediag, mecw, mediag = mcw_n, mdiag_n, ecw_n, ediag_n, mecw_n, mediag_n
-        # Swap (ccw, diag)
         mccw_n = np.where(do_pm_kd, mdiag, mccw)
         mdiag_n = np.where(do_pm_kd, mccw, mdiag)
         eccw_n = np.where(do_pm_kd, ediag, eccw)
         ediag_n = np.where(do_pm_kd, eccw, ediag)
-        meccw_n = np.where(do_pm_kd, mediag, meccw)
-        mediag_n = np.where(do_pm_kd, meccw, mediag)
+        meccw_n = np.where(do_pm_kd, mediag & META_LOW_MASK, meccw)
+        mediag_n = np.where(do_pm_kd, meccw & META_LOW_MASK, mediag)
         mccw, mdiag, eccw, ediag, meccw, mediag = mccw_n, mdiag_n, eccw_n, ediag_n, meccw_n, mediag_n
 
         # --- PUMP_E (11): actively pump 2 energy to neighbor along dir (even unbonded) ---
@@ -679,11 +812,11 @@ def step_lattice(
         ifeq_cw = act_ifeq & pick_cw & (ecw < emax_cw)
         ifeq_ccw = act_ifeq & pick_ccw & (eccw < emax_ccw)
         es = np.where(ifeq_cw | ifeq_ccw, es - np.uint8(params.e_ctrl + 1), es)
-        mes = np.where(act_ifeq & (~eq_match), (((s_dir + np.uint8(1)) & np.uint8(3)) | (s_flag << np.uint8(2))), mes)
+        mes = np.where(act_ifeq & (~eq_match), (mes & META_HBOND_MASK) | (((s_dir + np.uint8(1)) & np.uint8(3)) | (s_flag << np.uint8(2))), mes)
         ecw = np.where(ifeq_cw, ecw + np.uint8(1), ecw)
-        mecw = np.where(ifeq_cw, cw_dir | ifeq_flag, mecw)
+        mecw = np.where(ifeq_cw, (mecw & META_HBOND_MASK) | cw_dir | ifeq_flag, mecw)
         eccw = np.where(ifeq_ccw, eccw + np.uint8(1), eccw)
-        meccw = np.where(ifeq_ccw, ccw_dir | ifeq_flag, meccw)
+        meccw = np.where(ifeq_ccw, (meccw & META_HBOND_MASK) | ccw_dir | ifeq_flag, meccw)
 
         # --- SPLIT_E (13): fork energy to both bonded neighbors ---
         act_split = (
@@ -700,21 +833,21 @@ def step_lattice(
         tx2 = np.minimum(half, np.where(eccw < emax_ccw, emax_ccw - eccw, np.uint8(0)))
         es = np.where(act_split, es - np.uint8(params.e_ctrl) - tx1 - tx2, es)
         ecw = np.where(act_split, ecw + tx1, ecw)
-        mecw = np.where(act_split, cw_dir | np.uint8(4), mecw)
+        mecw = np.where(act_split, (mecw & META_HBOND_MASK) | cw_dir | np.uint8(4), mecw)
         eccw = np.where(act_split, eccw + tx2, eccw)
-        meccw = np.where(act_split, ccw_dir | np.uint8(4), meccw)
+        meccw = np.where(act_split, (meccw & META_HBOND_MASK) | ccw_dir | np.uint8(4), meccw)
 
         # --- TURN (14): rotate dir +1 and forward 1 energy ---
         act_turn = (ms == TURN) & (es >= 2) & (bonded_cw | bonded_ccw)
         new_dir = (s_dir + np.uint8(1)) & np.uint8(3)
         turn_cw = act_turn & bonded_cw & ((new_dir == cw_dir) | (~bonded_ccw)) & (ecw < emax_cw)
         turn_ccw = act_turn & (~turn_cw) & bonded_ccw & (eccw < emax_ccw)
-        mes = np.where(act_turn, new_dir | (s_flag << np.uint8(2)), mes)
+        mes = np.where(act_turn, (mes & META_HBOND_MASK) | new_dir | (s_flag << np.uint8(2)), mes)
         es = np.where(turn_cw | turn_ccw, es - np.uint8(1), es)
         ecw = np.where(turn_cw, ecw + np.uint8(1), ecw)
-        mecw = np.where(turn_cw, cw_dir | np.uint8(4), mecw)
+        mecw = np.where(turn_cw, (mecw & META_HBOND_MASK) | cw_dir | np.uint8(4), mecw)
         eccw = np.where(turn_ccw, eccw + np.uint8(1), eccw)
-        meccw = np.where(turn_ccw, ccw_dir | np.uint8(4), meccw)
+        meccw = np.where(turn_ccw, (meccw & META_HBOND_MASK) | ccw_dir | np.uint8(4), meccw)
 
         # --- GATE (15): allosteric substrate valve (conducts only if RAW_NUTRIENT in block) ---
         has_nut_block = (mcw == RAW_NUTRIENT) | (mccw == RAW_NUTRIENT) | (mdiag == RAW_NUTRIENT)
@@ -726,10 +859,10 @@ def step_lattice(
         gtx_ccw = np.minimum(gate_amt, np.where(eccw < emax_ccw, emax_ccw - eccw, np.uint8(0)))
         es = np.where(gate_cw, es - gtx_cw, es)
         ecw = np.where(gate_cw, ecw + gtx_cw, ecw)
-        mecw = np.where(gate_cw, cw_dir | np.uint8(4), mecw)
+        mecw = np.where(gate_cw, (mecw & META_HBOND_MASK) | cw_dir | np.uint8(4), mecw)
         es = np.where(gate_ccw, es - gtx_ccw, es)
         eccw = np.where(gate_ccw, eccw + gtx_ccw, eccw)
-        meccw = np.where(gate_ccw, ccw_dir | np.uint8(4), meccw)
+        meccw = np.where(gate_ccw, (meccw & META_HBOND_MASK) | ccw_dir | np.uint8(4), meccw)
 
         # Scatter updated 4 slots back
         _scatter_slot(m, s, ms)
@@ -798,6 +931,26 @@ def step_lattice(
             _scatter_slot(en, s, es)
             _scatter_slot(me, s, mes)
 
+    # Sub-phase 3b (v1.4 template_mode=1): H-bond template check & thermal unzipping
+    if params.template_mode == 1:
+        p_uz = np.float32(params.p_unzip)
+        for k in range(4):
+            s = (rot + k) & 3
+            cw = (s + 1) & 3
+            ccw = (s + 3) & 3
+            cw_dir = ((s + 1) & 3).astype(np.uint8)
+            ccw_dir = ((s + 2) & 3).astype(np.uint8)
+            u_uz = rng.next_f32()
+            mes = _gather_slot(me, s)
+            is_nasc = (mes & META_NASCENT_BIT) != 0
+            pdir = (mes >> np.uint8(5)) & np.uint8(3)
+            mcw = _gather_slot(m, cw)
+            mccw = _gather_slot(m, ccw)
+            tmpl_gone = ((pdir == cw_dir) & (mcw < 2)) | ((pdir == ccw_dir) & (mccw < 2))
+            do_uz = is_nasc & (tmpl_gone | (u_uz < p_uz))
+            mes = np.where(do_uz, mes & META_LOW_MASK, mes)
+            _scatter_slot(me, s, mes)
+
     # ------------------------------------------------------------------
     # Sub-phase 4: Passive Diffusion & Affinity Bias (Unbonded Swaps)
     # ------------------------------------------------------------------
@@ -856,14 +1009,17 @@ def step_lattice(
             | ((mv > 0) & (mu == 0) & (wv > wu))
         )
         p_sw = np.where(moving_away, p_diff_eff * aff_suppress, p_diff_eff)
+        if params.template_mode == 1:
+            is_nasc_pair = ((meu & META_NASCENT_BIT) != 0) | ((mev & META_NASCENT_BIT) != 0)
+            p_sw = np.where(is_nasc_pair, p_sw * np.float32(0.05), p_sw)
         do_sw = eligible & (u_sw < p_sw)
 
         _scatter_slot(m, u_slot, np.where(do_sw, mv, mu))
         _scatter_slot(m, v_slot, np.where(do_sw, mu, mv))
         _scatter_slot(en, u_slot, np.where(do_sw, ev, eu))
         _scatter_slot(en, v_slot, np.where(do_sw, eu, ev))
-        _scatter_slot(me, u_slot, np.where(do_sw, mev, meu))
-        _scatter_slot(me, v_slot, np.where(do_sw, meu, mev))
+        _scatter_slot(me, u_slot, np.where(do_sw, mev & META_LOW_MASK, meu))
+        _scatter_slot(me, v_slot, np.where(do_sw, meu & META_LOW_MASK, mev))
 
     # ------------------------------------------------------------------
     # Sub-phase 4b: Polymer Thermal Mobility (Degree-1 Pivot & Degree-2 Kink Flip)
@@ -922,8 +1078,8 @@ def step_lattice(
             _scatter_slot(m, v_slot, np.where(do_move, mu, mv))
             _scatter_slot(en, u_slot, np.where(do_move, ev, eu))
             _scatter_slot(en, v_slot, np.where(do_move, eu, ev))
-            _scatter_slot(me, u_slot, np.where(do_move, mev, meu))
-            _scatter_slot(me, v_slot, np.where(do_move, meu, mev))
+            _scatter_slot(me, u_slot, np.where(do_move, mev & META_LOW_MASK, meu))
+            _scatter_slot(me, v_slot, np.where(do_move, meu & META_LOW_MASK, mev))
             _scatter_slot(bo, u_slot, bu_n)
             _scatter_slot(bo, v_slot, bv_n)
             _scatter_slot(bo, cw_slot, bcw_n)

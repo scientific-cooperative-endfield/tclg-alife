@@ -260,6 +260,65 @@ def main() -> None:
     assert mean_e_st > mean_e_no, f"STORE failed to retain more nocturnal energy: {mean_e_st} <= {mean_e_no}"
     print("STORE NIGHT-SURVIVAL ADVANTAGE PASSED!")
 
+    # --- 5. Sequence Fidelity A/B Test (v1.3 template_mode=0 vs v1.4 template_mode=1) ---
+    print("\n=== Sequence Fidelity A/B Test (10 seeds x 1500 steps, HARV-STORE-SYNTH-BOND, p_abiotic=0, bg=0) ===")
+    for passenger_name, passenger_id in [("STORE", STORE), ("WIRE", WIRE)]:
+        res_mode = {}
+        for tmode in (0, 1):
+            fb_batch, fh, fw = 10, 24, 24
+            f_rng = np.random.default_rng(14141)
+            fm = np.zeros((fb_batch, fh, fw), dtype=np.uint8)
+            fm[f_rng.random((fb_batch, fh, fw)) < 0.50] = RAW_NUTRIENT
+            fb = np.zeros((fb_batch, fh, fw), dtype=np.uint8)
+            fe = np.zeros((fb_batch, fh, fw), dtype=np.uint8)
+            fme = np.zeros((fb_batch, fh, fw), dtype=np.uint8)
+
+            for b in range(fb_batch):
+                # 4-mer: HARV - PASSENGER - SYNTH - BOND
+                fm[b, 12, 10] = HARV; fm[b, 12, 11] = passenger_id; fm[b, 12, 12] = SYNTH; fm[b, 12, 13] = BOND
+                fb[b, 12, 10] = BOND_E
+                fb[b, 12, 11] = BOND_W | BOND_E
+                fb[b, 12, 12] = BOND_W | BOND_E
+                fb[b, 12, 13] = BOND_W
+                fe[b, 12, 10:14] = 5
+
+            f_state = LatticeState(fm, fb, fe, fme, np.ones((fh, fw), dtype=np.float32), 0)
+            f_params = PhysicsParams(
+                temperature=0.003,
+                energy_inflow=0.90,
+                bg_inflow_ratio=0.0,
+                p_diss=0.04,
+                p_abiotic=0.0,
+                affinity_bias=0.6,
+                template_mode=tmode,
+                p_unzip=0.02,
+            )
+            for _ in range(1500):
+                step_lattice(f_state, f_params, seed=7714)
+
+            # Measure passenger fraction and bonded pairs (PASSENGER-SYNTH or HARV-PASSENGER)
+            p_fracs = []
+            pair_cnts = []
+            for b in range(fb_batch):
+                mb = f_state.matter[b]; bb = f_state.bonds[b]
+                n_mon = int(np.sum(mb >= 2))
+                n_pas = int(np.sum(mb == passenger_id))
+                p_fracs.append(n_pas / max(1, n_mon))
+                # Count covalent bonds linking passenger to HARV or SYNTH
+                is_p = mb == passenger_id
+                e_nbr = np.roll(mb, -1, axis=1)
+                s_nbr = np.roll(mb, -1, axis=0)
+                he = is_p & ((bb & BOND_E) != 0) & ((e_nbr == HARV) | (e_nbr == SYNTH))
+                hs = is_p & ((bb & BOND_S) != 0) & ((s_nbr == HARV) | (s_nbr == SYNTH))
+                re = ((mb == HARV) | (mb == SYNTH)) & ((bb & BOND_E) != 0) & (e_nbr == passenger_id)
+                rs = ((mb == HARV) | (mb == SYNTH)) & ((bb & BOND_S) != 0) & (s_nbr == passenger_id)
+                pair_cnts.append(int(np.sum(he) + np.sum(hs) + np.sum(re) + np.sum(rs)))
+            res_mode[tmode] = (float(np.mean(p_fracs)), float(np.mean(pair_cnts)))
+        print(
+            f"  {passenger_name}: mode=0 (v1.3) frac={100*res_mode[0][0]:5.2f}%, pairs={res_mode[0][1]:5.2f} | "
+            f"mode=1 (v1.4) frac={100*res_mode[1][0]:5.2f}%, pairs={res_mode[1][1]:5.2f}"
+        )
+
 
 if __name__ == "__main__":
     main()

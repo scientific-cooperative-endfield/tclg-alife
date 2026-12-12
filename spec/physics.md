@@ -1,6 +1,6 @@
-# Thermo-Catalytic Lattice Gas (TCLG) — Physics Specification v1.3
+# Thermo-Catalytic Lattice Gas (TCLG) — Physics Specification v1.4
 
-This document defines the exact, self-contained mathematical transition rules for the **Thermo-Catalytic Lattice Gas (TCLG) v1.3** substrate. Both the reference CPU kernel (`src/tclg_cpu.py`) and the GPU kernel (`src/tclg_gpu.py`) MUST implement this specification identically.
+This document defines the exact, self-contained mathematical transition rules for the **Thermo-Catalytic Lattice Gas (TCLG) v1.4** substrate, adding local stereochemical template replication (**H-Bond Registry**, toggleable via `template_mode in {0, 1}`) and drifting photic bands (`light_drift_period`). When `template_mode = 0, light_drift_period = 0`, `v1.4` is bit-for-bit identical to `v1.3`.
 
 ---
 
@@ -36,7 +36,7 @@ For a batch of $B$ independent worlds on an $H \times W$ toroidal lattice:
 | `matter` | `uint8` | `0..15` | `0`: `VACUUM`, `1`: `RAW_NUTRIENT`, `2..15`: 14 functional monomers |
 | `bonds` | `uint8` | `0..15` | Bitmask: `N=1 (0b0001)`, `E=2 (0b0010)`, `S=4 (0b0100)`, `W=8 (0b1000)` |
 | `energy` | `uint8` | `0..E_max(m)` | Local free energy quanta: **`E_max = 6`** for all standard monomers (`matter != STORE`); **`E_max = 15`** exclusively for `STORE` (`6`). |
-| `meta` | `uint8` | `0..15` | Bits `0..1`: `dir` (`0=N, 1=E, 2=S, 3=W`); Bits `2..3`: `flag` (`0=IDLE, 1=EXCITED, 2=ALT, 3=GATED`) |
+| `meta` | `uint8` | `0..127` | Bits `0..1`: `dir` (`0=N, 1=E, 2=S, 3=W`); Bits `2..3`: `flag` (`0..3`); **Bit `4`**: `nascent` (`0`=mature, `1`=H-bonded to template); **Bits `5..6`**: `pair_dir` (`0..3`, direction from this cell `R` to its template `T`). Invariants: `matter < 2 => nascent == 0`; any cell movement clears `nascent` and `pair_dir`. |
 
 ---
 
@@ -84,6 +84,9 @@ Temperature $T \ge 0$ controls thermal noise. All probabilities are clamped to $
 | Membrane decay factor | `memb_decay_factor` | `1.0` | Strictly `1.0` in v1.3 (Zero-Cheat Decay Audit: all 14 monomers and bond pairs decay at `1.0x`). |
 | Day/night period | `day_period` | `0` | External light cycle period (`0` = constant light; `>0` = 50% day `E_field`, 50% night `0.0`). |
 | Periodic light bands | `n_light_bands` | `1` | Number of periodic vertical light bands (`1` or `2`) with total lit area `light_width_frac`. |
+| Light drift period | `light_drift_period` | `0` | External shift period (`0` = static; `>0` = bands shift by `+1` along `x` every `light_drift_period` steps). |
+| Template mode | `template_mode` | `0` | `0` = exact `v1.3` bag-of-monomers baseline; `1` = `v1.4` H-Bond Registry stereochemical template replication. |
+| H-bond unzip rate | `p_unzip` | `0.02` | Per-step thermal melting probability resetting `nascent = 0` so daughter strands separate from parent templates. |
 | Catalytic costs | `E_synth, E_bond, E_cleave, E_cleave_ret, E_pump_m, E_pump_e, E_ctrl` | `4, 3, 2, 1, 2, 1, 1` | Integer energy costs (`CLEAVE` Mode A $\Delta\Phi = -3$, Mode B $\Delta\Phi = -1$, `SYNTH+CLEAVE` net `-2 E`). |
 
 ---
@@ -150,7 +153,18 @@ Therefore, at `energy_inflow = 0` and $T > 0, p_{\text{diss}} > 0$, the lattice 
 
 ---
 
-## 7. Minimal Theoretical Autocatalytic Structure (Reachability Baseline, v1.1)
+## 7. H-Bond Registry Stereochemical Template Replication (`template_mode = 1`, v1.4)
+
+Strictly local inside each $2\times 2$ Margolus block with zero new tensors (encoded in `meta` bits `4..6`) and strictly preserving $\Delta\Phi \le 0$:
+1. **H-Bond Check & Thermal Unzipping (Sub-phase 3):** If `nascent == 1` and the orthogonal neighbor in `pair_dir` (when inside the current $2\times 2$ block) has `matter < 2`, reset `nascent = 0`. Additionally reset `nascent = 0` with probability `p_unzip` (default `0.02`).
+2. **Nascent Diffusion Retention (Sub-phase 4a):** Unbonded `nascent == 1` cells have passive diffusion probability multiplied by `0.05` (retaining nascent monomers opposite their template until `BOND` ligates them). Bonded daughter chains (`bonds != 0`) are NOT slowed in Pivot/Kink. Any actual cell move clears `nascent = 0`.
+3. **Orthogonal Template Copying (`SYNTH`, `bonds[self] != 0`, `energy >= 4`):** Selects a `RAW_NUTRIENT` slot `R` in the block preferring one with a mature (`nascent == 0`) orthogonal bonded neighbor `T != self` (Priority 1, trans-template) or `T = self` (Priority 2, auto-template). Copies `matter[T]` (with `p_copy_err`) and sets `nascent[R] = 1, pair_dir[R] = dir(R -> T)`. Falls back to `v1.3` uniform selection (`nascent = 0`) if no mature orthogonal bonded template exists.
+4. **Anti-Crosslink & Templated Ligation (`BOND`, `energy >= 3`, `< 3` internal bonds):**
+   - **Anti-Crosslink:** `BOND` NEVER links `(A, B)` if `nascent[A] == 1` with `pair_dir[A] == dir(A -> B)` or `nascent[B] == 1` with `pair_dir[B] == dir(B -> A)`.
+   - **Priority 1 (Templated Ligation):** Prefers allowed pairs `(A, B)` where both are `nascent == 1` with identical `pair_dir` perpendicular to `A—B`, or one is `nascent == 1` (with `pair_dir` perpendicular to `A—B`) and the other already has `bonds != 0`.
+   - **Priority 2:** Standard `v1.3` ligation among allowed non-crosslink pairs.
+
+## 8. Minimal Theoretical Autocatalytic Structure (Reachability Baseline, v1.1–v1.4)
 
 With allosteric `SYNTH` (self-copying permitted with uniform template weight ONLY when `bonds[self] != 0`) and collisional `HARV` transfer capped at `e_nbr < 3`, unbonded gas `HARV + SYNTH` strictly cannot replicate `SYNTH`. The minimal theoretical autocatalytic motif is a **3-monomer bonded chain**:
 

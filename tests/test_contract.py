@@ -56,7 +56,10 @@ def assert_invariants(state, expected_mass: np.ndarray) -> None:
     assert np.all(matter <= 15), f"matter > 15 at step {state.step}"
     assert np.all(bonds <= 15), f"bonds > 15 at step {state.step}"
     assert np.all(energy <= E_MAX), f"energy > {E_MAX} at step {state.step}"
-    assert np.all(meta <= 15), f"meta > 15 at step {state.step}"
+    assert np.all(meta <= 127), f"meta > 127 at step {state.step}"
+    assert np.all((meta[matter < 2] & 0x10) == 0), (
+        f"VACUUM or RAW_NUTRIENT has nascent bit set at step {state.step}"
+    )
 
     # 3. Vacuum and RAW_NUTRIENT cannot hold covalent bonds
     assert np.all(bonds[matter < 2] == 0), (
@@ -89,6 +92,7 @@ def test_mass_conservation_and_bond_symmetry_1000_steps() -> None:
         p_diss=0.03,
         p_abiotic=0.005,
         affinity_bias=0.4,
+        template_mode=1,
     )
     state = init_lattice(
         batch=4,
@@ -227,6 +231,7 @@ def test_lyapunov_non_increasing_all_14_monomers() -> None:
         p_diss=0.0,  # Zero passive dissipation to test pure catalytic/control energy balance!
         p_abiotic=0.0,
         affinity_bias=0.4,
+        template_mode=1,
     )
     # Build 14 worlds (one focused on each monomer type 2..15 mixed with neighbors & bonds)
     # plus 2 fully random mixed worlds
@@ -478,3 +483,66 @@ def test_no_harv_no_life_in_light() -> None:
     assert int(np.sum(state.matter >= 2)) == 0, (
         f"Non-HARV polymer failed to die out in light: {int(np.sum(state.matter >= 2))} monomers left"
     )
+
+
+def test_v13_exact_compatibility() -> None:
+    """When template_mode=0 and light_drift_period=0, v1.4 never sets H-bond bits (meta <= 15)."""
+    params = PhysicsParams(
+        temperature=0.01,
+        energy_inflow=0.5,
+        bg_inflow_ratio=0.0,
+        p_abiotic=0.0,
+        template_mode=0,
+        light_drift_period=0,
+    )
+    state = init_lattice(batch=2, height=16, width=16, seed=1414, monomer_density=0.20)
+    init_mass = np.sum(state.matter > 0, axis=(1, 2), dtype=np.int64)
+    for _ in range(100):
+        step_lattice(state, params, seed=1414)
+        assert_invariants(state, init_mass)
+        assert np.all(state.meta <= 15), f"H-bond bits leaked in template_mode=0 at step {state.step}"
+
+
+def test_no_crosslink_parent_daughter() -> None:
+    """Anti-Crosslink unit test: on [SYNTH-BOND; SYNTH' BOND'] with nascent=1, pair_dir=N(0),
+    BOND MUST ligate strictly SYNTH'-BOND' and NEVER crosslink SYNTH-SYNTH' or BOND-BOND'."""
+    h, w = 4, 4
+    matter = np.zeros((1, h, w), dtype=np.uint8)
+    bonds = np.zeros((1, h, w), dtype=np.uint8)
+    energy = np.zeros((1, h, w), dtype=np.uint8)
+    meta = np.zeros((1, h, w), dtype=np.uint8)
+
+    # Top row (parent): (0,0) SYNTH -- (0,1) BOND
+    matter[0, 0, 0] = SYNTH
+    matter[0, 0, 1] = BOND
+    bonds[0, 0, 0] = BOND_E
+    bonds[0, 0, 1] = BOND_W
+    energy[0, 0, 1] = 6  # charged parent BOND
+
+    # Bottom row (nascent daughter, pair_dir=N=0 -> meta = 0x10 | (0 << 5) = 0x10)
+    matter[0, 1, 0] = SYNTH
+    matter[0, 1, 1] = BOND
+    meta[0, 1, 0] = 0x10
+    meta[0, 1, 1] = 0x10
+
+    state = LatticeState(matter, bonds, energy, meta, np.zeros((h, w), dtype=np.float32), step=0)
+    params = PhysicsParams(
+        temperature=0.0,
+        energy_inflow=0.0,
+        p_diss=0.0,
+        p_abiotic=0.0,
+        p_diff=0.0,
+        template_mode=1,
+        p_unzip=0.0,
+    )
+    # Step 0 has Margolus offset (0, 0), so (0,0)-(0,1)-(1,1)-(1,0) is one exact 2x2 block!
+    step_lattice(state, params, seed=42)
+
+    # Parent-daughter vertical crosslinks MUST remain 0
+    assert (state.bonds[0, 0, 0] & BOND_S) == 0, "Crosslink formed on SYNTH-SYNTH'!"
+    assert (state.bonds[0, 0, 1] & BOND_S) == 0, "Crosslink formed on BOND-BOND'!"
+    assert (state.bonds[0, 1, 0] & BOND_N) == 0, "Crosslink formed on SYNTH'-SYNTH!"
+    assert (state.bonds[0, 1, 1] & BOND_N) == 0, "Crosslink formed on BOND'-BOND!"
+    # Daughter horizontal bond SYNTH'-BOND' MUST have formed!
+    assert (state.bonds[0, 1, 0] & BOND_E) != 0, "Templated daughter bond SYNTH'-BOND' failed to form!"
+    assert (state.bonds[0, 1, 1] & BOND_W) != 0, "Templated daughter bond BOND'-SYNTH' failed to form!"
