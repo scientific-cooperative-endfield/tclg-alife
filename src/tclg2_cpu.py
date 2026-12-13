@@ -185,7 +185,8 @@ class PhysicsParamsV2:
     p_poly_move_scale: float = 8.0
     hydro_barrier: float = 0.15
     affinity_bias: float = 0.5
-    p_unzip: float = 0.02
+    p_unzip: float = 0.01
+    p_lig_gen_mult: float = 0.15
     day_period: int = 0
     light_width_frac: float = 0.35
     n_light_bands: int = 1
@@ -415,6 +416,8 @@ def step_lattice_v2(
         if p_sub_dec > 0.0:
             rel_s = (ms >= np.uint8(SUB_MIN + 1)) & (ms <= SUB_MAX) & (u_sdec < p_sub_dec)
             ms = np.where(rel_s, ms - np.uint8(1), ms)
+            if stats is not None:
+                stats["flux_sub_decay"] = stats.get("flux_sub_decay", 0) + int(np.sum(rel_s))
 
         _scatter(m, s, ms)
         _scatter(en, s, es)
@@ -667,10 +670,14 @@ def step_lattice_v2(
             has_p1 = p1_cd | p1_kd | p1_sc | p1_sk
 
             # Priority 2: STRICTLY mature-only general ligation (BOTH nascent == 0!)
-            g_cd = ok_cd & (~n_cw) & (~n_dg)
-            g_kd = ok_kd & (~n_ccw) & (~n_dg)
-            g_sc = ok_sc & (~n_s) & (~n_cw)
-            g_sk = ok_sk & (~n_s) & (~n_ccw)
+            # Attenuated by entropic effective-molarity barrier p_lig_gen_mult for bonded catalysts
+            # (unbonded prebiotic monomers already carry the 20x solution penalty in p_lig)
+            gen_mult = np.where(is_bonded_cat, np.float32(params.p_lig_gen_mult), np.float32(1.0))
+            gen_ok = u_lig < (p_lig * gen_mult)
+            g_cd = ok_cd & gen_ok & (~n_cw) & (~n_dg)
+            g_kd = ok_kd & gen_ok & (~n_ccw) & (~n_dg)
+            g_sc = ok_sc & gen_ok & (~n_s) & (~n_cw)
+            g_sk = ok_sk & gen_ok & (~n_s) & (~n_ccw)
 
             p2_cd = (~has_p1) & g_cd
             p2_kd = (~has_p1) & (~p2_cd) & g_kd
@@ -815,8 +822,8 @@ def step_lattice_v2(
         eu = _gather(en, u_slot); ev = _gather(en, v_slot)
         u_cond = rng.next_f32()
         is_b = (bu & u_bit) != 0
-        u_to_v = is_b & (eu >= ev + np.uint8(2)) & (ev < E_MAX) & (u_cond < np.float32(0.5))
-        v_to_u = is_b & (~u_to_v) & (ev >= eu + np.uint8(2)) & (eu < E_MAX) & (u_cond < np.float32(0.5))
+        u_to_v = is_b & (eu >= ev + np.uint8(1)) & (ev < E_MAX) & (u_cond < np.float32(0.5))
+        v_to_u = is_b & (~u_to_v) & (ev >= eu + np.uint8(1)) & (eu < E_MAX) & (u_cond < np.float32(0.5))
         eu_n = np.where(u_to_v, eu - np.uint8(1), np.where(v_to_u, eu + np.uint8(1), eu))
         ev_n = np.where(u_to_v, ev + np.uint8(1), np.where(v_to_u, ev - np.uint8(1), ev))
 
