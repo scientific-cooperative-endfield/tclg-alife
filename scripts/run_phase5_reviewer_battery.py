@@ -369,8 +369,8 @@ def _assemble_strip_arena(
     # Clear cut vertical bonds strictly on strip boundaries (preserves 100% bond symmetry!)
     for y_top in (0, 32, 64, 96):
         y_bot = (y_top - 1) % H
-        bo[y_top, :] &= np.uint8(~BOND_N)
-        bo[y_bot, :] &= np.uint8(~BOND_S)
+        bo[y_top, :] &= np.uint8((~BOND_N) & 0x0F)
+        bo[y_bot, :] &= np.uint8((~BOND_S) & 0x0F)
 
     # Balance starting monomer mass within 5% by converting excess unbonded monomers to S0
     c1 = int(np.sum(iso == 1)); c2 = int(np.sum(iso == 2))
