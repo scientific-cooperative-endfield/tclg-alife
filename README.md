@@ -19,11 +19,15 @@
 | **Blind Chemistry Survival (`Multi-PERM8` / `Multi-PERM12`)** | 5/5 chemistries | **5/5 chemistries (`40/40` worlds alive)** |
 
 ### Summary Figures & Formal Certificates
-- **Phase 1b (`v3.1` Calibration & `FULL_COLD` Class 3 Breakthrough):** [`runs/phase1b_v31/phase1b_v31_report.png`](runs/phase1b_v31/phase1b_v31_report.png)
-- **Phase 2 (Finite-Size Scaling `64→256`, `Multi-PERM12`, `8×8` Flux Audit, `2.0M` Tournament):** [`runs/phase2_v31/phase2_v31_report.png`](runs/phase2_v31/phase2_v31_report.png)
+- **Phase 1b (`v3.1` Calibration & `FULL_COLD` Class 3 Breakthrough):** [`docs/figures/phase1b_v31_report.png`](docs/figures/phase1b_v31_report.png)
+- **Phase 2 (Finite-Size Scaling `64→256`, `Multi-PERM12`, `8×8` Flux Audit, `2.0M` Tournament):** [`docs/figures/phase2_v31_report.png`](docs/figures/phase2_v31_report.png)
 - **Full Comparative Scientific Report:** [`docs/TCLG_FINAL_REPORT.md`](docs/TCLG_FINAL_REPORT.md)
 - **Formal UNSAT Certificates:** [`verification/formal_certificate_v31.json`](verification/formal_certificate_v31.json) · [`verification/formal_certificate_v21.json`](verification/formal_certificate_v21.json)
 - **Specifications:** [`spec/physics_v3.md`](spec/physics_v3.md) · [`spec/physics_v2.md`](spec/physics_v2.md)
+
+![TCLG v3.1 Phase 1b Report](docs/figures/phase1b_v31_report.png)
+
+![TCLG v3.1 Phase 2 Report](docs/figures/phase2_v31_report.png)
 
 ---
 
