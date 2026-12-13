@@ -284,11 +284,82 @@ def test_all_decay_equal_one_and_lock_separation() -> None:
     for i in range(len(all17)):
         for j in range(i + 1, len(all17)):
             assert int(POPCOUNT8[all17[i] ^ all17[j]]) >= 3
-    # Verify prebiotic ignition: at least one unbonded monomer at d==1 to LOCK_LIG and LOCK_CAT[6,3]
+    # Verify prebiotic ignition (v2.1): 2 unbonded monomers at d==1 to LOCK_LIG and 2 to upper LOCK_CAT
     k_monos = [int(PERM8[(r << 5) | (r << 2) | 0]) for r in range(8)]
-    assert min(int(POPCOUNT8[k ^ int(LOCK_LIG)]) for k in k_monos) == 1
-    assert min(int(POPCOUNT8[k ^ int(LOCK_CAT[6, 3])]) for k in k_monos) == 1
+    assert sum(1 for k in k_monos if int(POPCOUNT8[k ^ int(LOCK_LIG)]) == 1) >= 2
+    assert sum(1 for k in k_monos if int(POPCOUNT8[k ^ int(LOCK_CAT[6, 3])]) == 1 or int(POPCOUNT8[k ^ int(LOCK_CAT[6, 2])]) == 1) >= 2
     # Verify 8 LOCK_LYSE pairwise d >= 3
     for i in range(8):
         for j in range(i + 1, 8):
             assert int(POPCOUNT8[int(LOCK_LYSE[i]) ^ int(LOCK_LYSE[j])]) >= 3
+
+
+def test_v21_proteolysis_lysis_strict_d0_and_hydro_armor() -> None:
+    """Verify v2.1: LOCK_LYSE and LOCK_BOND fire strictly at d==0 (0.0 at d==1),
+    and d==0 is attenuated to 0.3 on hydrophobic targets vs 1.0 on polar targets."""
+    from src.tclg2_cpu import LOCK_BOND
+
+    def find_site_for_key(target_k: int) -> tuple[int, int, int]:
+        pos = int(np.where(PERM8 == np.uint8(target_k))[0][0])
+        return (pos >> 5) & 7, (pos >> 2) & 7, pos & 3
+
+    def run_lysis_trials(target_k: int, prey_r: int, n_trials: int = 80) -> int:
+        rc, rp, geo = find_site_for_key(target_k)
+        hits = 0
+        params = PhysicsParamsV2(temperature=0.0, photo_inflow=0.0, p_diss=0.0, p_diff=0.0, p_unzip=0.0)
+        for trial in range(n_trials):
+            m = np.zeros((1, 4, 4), dtype=np.uint8)
+            b = np.zeros_like(m); e = np.zeros_like(m); me = np.zeros_like(m)
+            # Dimer (0,0)-(0,1): catalyst at (0,1) with partner (0,0) (d_cp=W)
+            m[0, 0, 0] = MON_MIN + rp
+            m[0, 0, 1] = MON_MIN + rc
+            b[0, 0, 0] = BOND_E; b[0, 0, 1] = BOND_W
+            if geo == 1:
+                m[0, 0, 2] = MON_MIN; b[0, 0, 1] |= BOND_E; b[0, 0, 2] |= BOND_W
+            elif geo == 2:
+                m[0, 3, 1] = MON_MIN; b[0, 0, 1] |= BOND_N; b[0, 3, 1] |= BOND_S
+            elif geo == 3:
+                m[0, 0, 2] = MON_MIN; m[0, 3, 1] = MON_MIN
+                b[0, 0, 1] |= (BOND_E | BOND_N); b[0, 0, 2] |= BOND_W; b[0, 3, 1] |= BOND_S
+            # Unbonded prey at (1,1), orthogonal S neighbor of catalyst (0,1) inside block (0,0)-(1,1)
+            m[0, 1, 1] = MON_MIN + prey_r
+            st = LatticeStateV2(m, b, e, me, np.zeros((4, 4), dtype=np.float32), step=0)
+            stats: dict[str, int] = {}
+            step_lattice_v2(st, params, seed=1000 + trial, stats=stats)
+            hits += stats.get("flux_lyse", 0)
+        return hits
+
+    # Polar prey r=0: d==1 must give 0, d==0 must give 100% (80/80)
+    assert run_lysis_trials(int(LOCK_LYSE[0]) ^ 1, prey_r=0, n_trials=40) == 0, "d==1 must NEVER lyse!"
+    polar_hits = run_lysis_trials(int(LOCK_LYSE[0]), prey_r=0, n_trials=80)
+    assert polar_hits == 80, f"Exact d==0 on polar prey expected 80/80, got {polar_hits}"
+
+    # Hydrophobic prey r=1: d==1 must give 0, d==0 must give ~30% (0.3x armor)
+    assert run_lysis_trials(int(LOCK_LYSE[1]) ^ 1, prey_r=1, n_trials=40) == 0, "d==1 must NEVER lyse H!"
+    hydro_hits = run_lysis_trials(int(LOCK_LYSE[1]), prey_r=1, n_trials=200)
+    assert 30 <= hydro_hits <= 95, f"Exact d==0 on H prey expected ~60/200 (0.3x), got {hydro_hits}"
+
+    # Verify LOCK_BOND at d==1 gives 0 proteolysis
+    rc, rp, geo = find_site_for_key(int(LOCK_BOND[0, 0]) ^ 1)
+    params = PhysicsParamsV2(temperature=0.0, photo_inflow=0.0, p_diss=0.0, p_diff=0.0, p_unzip=0.0)
+    prot_d1 = 0
+    for trial in range(40):
+        m = np.zeros((1, 4, 4), dtype=np.uint8)
+        b = np.zeros_like(m); e = np.zeros_like(m); me = np.zeros_like(m)
+        m[0, 0, 0] = MON_MIN + rp; m[0, 0, 1] = MON_MIN + rc
+        b[0, 0, 0] = BOND_E; b[0, 0, 1] = BOND_W; e[0, 0, 1] = 6
+        if geo == 1:
+            m[0, 0, 2] = MON_MIN; b[0, 0, 1] |= BOND_E; b[0, 0, 2] |= BOND_W
+        elif geo == 2:
+            m[0, 3, 1] = MON_MIN; b[0, 0, 1] |= BOND_N; b[0, 3, 1] |= BOND_S
+        elif geo == 3:
+            m[0, 0, 2] = MON_MIN; m[0, 3, 1] = MON_MIN
+            b[0, 0, 1] |= (BOND_E | BOND_N); b[0, 0, 2] |= BOND_W; b[0, 3, 1] |= BOND_S
+        # Foreign bond (1,0)-(1,1) of R0-R0
+        m[0, 1, 0] = MON_MIN; m[0, 1, 1] = MON_MIN
+        b[0, 1, 0] = BOND_E; b[0, 1, 1] = BOND_W
+        st = LatticeStateV2(m, b, e, me, np.zeros((4, 4), dtype=np.float32), step=0)
+        stats: dict[str, int] = {}
+        step_lattice_v2(st, params, seed=2000 + trial, stats=stats)
+        prot_d1 += stats.get("flux_cleave_bond", 0)
+    assert prot_d1 == 0, f"d==1 LOCK_BOND must NEVER cleave, got {prot_d1}"

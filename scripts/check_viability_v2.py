@@ -43,6 +43,10 @@ def find_4mer_fold(
     lock_c: int,
     forbid_cat_hi_ge: int | None = None,
     forbid_self_lyse: bool = False,
+    forbid_residues: tuple[int, ...] = (),
+    max_da: int = 1,
+    max_db: int = 1,
+    max_dc: int = 1,
 ) -> tuple[tuple[int, int, int], tuple[int, int, int, int], tuple[int, int]]:
     """Find a compact 4-mer (r0,r1,r2,r3) + interior bend geometries (g1,g2) in {1,2}
     whose 6 active sites cover lock_a, lock_b, lock_c with Hamming distance <= 1.
@@ -64,7 +68,9 @@ def find_4mer_fold(
                             da = min(int(POPCOUNT8[k ^ lock_a]) for k in keys)
                             db = min(int(POPCOUNT8[k ^ lock_b]) for k in keys)
                             dc = min(int(POPCOUNT8[k ^ lock_c]) for k in keys)
-                            if da <= 1 and db <= 1 and dc <= 1:
+                            if da <= max_da and db <= max_db and dc <= max_dc:
+                                if forbid_residues and any(r in forbid_residues for r in (r0, r1, r2, r3)):
+                                    continue
                                 if forbid_cat_hi_ge is not None:
                                     if any(
                                         POPCOUNT8[k ^ int(LOCK_CAT[hi, lo])] <= 1
@@ -75,7 +81,7 @@ def find_4mer_fold(
                                         continue
                                 if forbid_self_lyse:
                                     if any(
-                                        POPCOUNT8[k ^ int(LOCK_LYSE[r])] <= 1
+                                        POPCOUNT8[k ^ int(LOCK_LYSE[r])] == 0
                                         for k in keys
                                         for r in (r0, r1, r2, r3)
                                     ):
@@ -160,7 +166,8 @@ def main() -> None:
     # ---- Control 2: Syntrophic Waste-Eater (LOCK_CAT[3,0] in darkness: S3 waste vs S6 & S0) ----
     print("\n=== Control 2: Syntrophic Waste-Eater (LOCK_CAT[3,0] in darkness: S3 waste vs S6 vs S0) ===")
     d2, res2, geo2 = find_4mer_fold(
-        int(LOCK_CAT[3, 0]), int(LOCK_POLY), int(LOCK_LIG), forbid_cat_hi_ge=4, forbid_self_lyse=True
+        int(LOCK_CAT[3, 0]), int(LOCK_POLY), int(LOCK_LIG),
+        forbid_cat_hi_ge=4, forbid_self_lyse=True, forbid_residues=(1, 3),
     )
     m2 = np.zeros((6, h, w), dtype=np.uint8)
     u2 = rng.random((6, h, w))
@@ -189,10 +196,10 @@ def main() -> None:
     )
     print("  CONTROL 2 PASSED!")
 
-    # ---- Control 3: Lock-and-Key Predator (digests Species A [rA=0], 0 lysis on Species B [rB=2]) ----
-    print("\n=== Control 3: Lock-and-Key Predator (darkness: Species A [R0] vs Mutant Species B [R2]) ===")
-    r_a, r_b = 0, 2
-    d3, res3, geo3 = find_4mer_fold(int(LOCK_LYSE[r_a]), int(LOCK_POLY), int(LOCK_BOND[r_a, r_a]))
+    # ---- Control 3: Lock-and-Key Predator (digests Species A [rA=4], 0 lysis on Species B [rB=2]) ----
+    print("\n=== Control 3: Lock-and-Key Predator (darkness: Species A [R4] vs Mutant Species B [R2]) ===")
+    r_a, r_b = 4, 2
+    d3, res3, geo3 = find_4mer_fold(int(LOCK_LYSE[r_a]), int(LOCK_POLY), int(LOCK_LIG), max_da=0, max_db=2, max_dc=2)
 
     def _run_predator(prey_r: int, seed: int) -> tuple[float, float, dict[str, int]]:
         mp = np.zeros((2, h, w), dtype=np.uint8)

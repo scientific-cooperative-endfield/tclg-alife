@@ -54,12 +54,18 @@ CAT_LO_ARR = np.array([lo for _, lo in CAT_CHANNELS], dtype=np.uint8)
 CAT_LOCK_ARR = np.array([int(LOCK_CAT[hi, lo]) for hi, lo in CAT_CHANNELS], dtype=np.uint8)
 
 FLUX_SUB_DECAY = 0
-FLUX_POLY = 1
-FLUX_LIG_TMPL = 2
-FLUX_LIG_GEN = 3
-FLUX_BOND_BREAK = 4
-FLUX_LYSE = 5
-NUM_MISC_FLUX = 6
+FLUX_POLY_D0 = 1
+FLUX_POLY_D1 = 2
+FLUX_POLY_D2 = 3
+FLUX_LIG_TMPL_D0 = 4
+FLUX_LIG_TMPL_D1 = 5
+FLUX_LIG_TMPL_D2 = 6
+FLUX_LIG_GEN_D0 = 7
+FLUX_LIG_GEN_D1 = 8
+FLUX_LIG_GEN_D2 = 9
+FLUX_BOND_BREAK = 10
+FLUX_LYSE = 11
+NUM_MISC_FLUX = 12
 
 
 if cuda is not None:
@@ -123,17 +129,17 @@ if cuda is not None:
         return uint8(2)
 
     @cuda.jit(device=True, inline=True)
-    def _cat_prob(d, is_bonded):
+    def _cat_prob(d, is_bonded, allow_d2):
         if is_bonded:
             if d == uint8(0):
                 return float32(1.0)
             if d == uint8(1):
                 return float32(0.25)
+            if allow_d2 and d == uint8(2):
+                return float32(0.04)
             return float32(0.0)
-        if d == uint8(0):
+        if d <= uint8(1):
             return float32(0.05)
-        if d == uint8(1):
-            return float32(0.015)
         return float32(0.0)
 
     @cuda.jit(device=True, inline=True)
@@ -174,6 +180,7 @@ if cuda is not None:
         p_aff_bias,       # float32
         p_unzip_arr,      # float32
         p_lig_gen_arr,    # float32
+        p_copy_err_arr,   # float32
         p_day_period,     # int32
         p_drift_per,      # int32
         # Step scalars
@@ -250,9 +257,7 @@ if cuda is not None:
         p_sub_dec = float32(0.5) * temp
         if p_sub_dec > float32(1.0):
             p_sub_dec = float32(1.0)
-        p_copy_err = float32(0.5) * temp
-        if p_copy_err > float32(0.25):
-            p_copy_err = float32(0.25)
+        p_copy_err = p_copy_err_arr[b]
 
         day_per = p_day_period[b]
         is_day = (day_per == int32(0)) or ((step_idx % day_per) < (day_per // int32(2)))
@@ -263,9 +268,9 @@ if cuda is not None:
 
         # Local flux counters (flushed once per block at end)
         l_sub_dec = int32(0)
-        l_poly = int32(0)
-        l_lig_tmpl = int32(0)
-        l_lig_gen = int32(0)
+        l_poly_d0 = int32(0); l_poly_d1 = int32(0); l_poly_d2 = int32(0)
+        l_lt_d0 = int32(0); l_lt_d1 = int32(0); l_lt_d2 = int32(0)
+        l_lg_d0 = int32(0); l_lg_d1 = int32(0); l_lg_d2 = int32(0)
         l_prot = int32(0)
         l_lyse = int32(0)
 
@@ -373,7 +378,7 @@ if cuda is not None:
 
             acted = False
 
-            # ---- Reaction 1: Syntrophic Catabolism (S_hi -> S_lo, hi >= 2, hi - lo >= 2) ----
+            # ---- Reaction 1a: Syntrophic Catabolism (early priority if es < 4) ----
             hi_cw = uint8(mcw - uint8(1)) if (mcw >= uint8(3) and mcw <= uint8(SUB_MAX)) else uint8(0)
             hi_ccw = uint8(mccw - uint8(1)) if (mccw >= uint8(3) and mccw <= uint8(SUB_MAX)) else uint8(0)
             hi_dg = uint8(mdiag - uint8(1)) if (mdiag >= uint8(3) and mdiag <= uint8(SUB_MAX)) else uint8(0)
@@ -387,10 +392,11 @@ if cuda is not None:
             elif hi_dg >= uint8(2):
                 sub_pick = int32(2); sub_hi = hi_dg
 
+            cat_ready = False
+            best_lo = uint8(0)
+            best_ch = int32(-1)
             if sub_pick >= int32(0) and es < uint8(E_MAX):
                 best_d = uint8(8)
-                best_lo = uint8(0)
-                best_ch = int32(-1)
                 for ch in range(15):
                     if cat_hi[ch] == sub_hi:
                         d_ch = _popcount8(key_k ^ cat_lock[ch])
@@ -398,28 +404,31 @@ if cuda is not None:
                             best_d = d_ch
                             best_lo = cat_lo[ch]
                             best_ch = ch
-                p_cat = _cat_prob(best_d, is_bonded_cat)
+                p_cat = _cat_prob(best_d, is_bonded_cat, False)
                 if u_cat < p_cat:
-                    de = uint8(sub_hi - best_lo - uint8(1))
-                    new_e = int32(es) + int32(de)
-                    if new_e > int32(E_MAX):
-                        new_e = int32(E_MAX)
-                    es = uint8(new_e)
-                    new_sub_m = uint8(best_lo + uint8(SUB_MIN))
-                    if sub_pick == int32(0):
-                        mcw = new_sub_m
-                    elif sub_pick == int32(1):
-                        mccw = new_sub_m
-                    else:
-                        mdiag = new_sub_m
-                    acted = True
-                    if record_flux != int32(0) and best_ch >= int32(0):
-                        cuda.atomic.add(flux_cat_chan, (b, best_ch), int64(1))
+                    cat_ready = True
 
-            # ---- Reaction 2: Template Synthesis (LOCK_POLY, STRICT bonds[C] != 0) ----
+            if cat_ready and es < uint8(4):
+                de = uint8(sub_hi - best_lo - uint8(1))
+                new_e = int32(es) + int32(de)
+                if new_e > int32(E_MAX):
+                    new_e = int32(E_MAX)
+                es = uint8(new_e)
+                new_sub_m = uint8(best_lo + uint8(SUB_MIN))
+                if sub_pick == int32(0):
+                    mcw = new_sub_m
+                elif sub_pick == int32(1):
+                    mccw = new_sub_m
+                else:
+                    mdiag = new_sub_m
+                acted = True
+                if record_flux != int32(0) and best_ch >= int32(0):
+                    cuda.atomic.add(flux_cat_chan, (b, best_ch), int64(1))
+
+            # ---- Reaction 2: Template Synthesis (LOCK_POLY, STRICT bonds[C] != 0, d<=2 gradient) ----
             if is_bonded_cat and (not acted):
                 d_poly = _popcount8(key_k ^ lock_poly_val)
-                p_poly = float32(1.0) if d_poly == uint8(0) else (float32(0.25) if d_poly == uint8(1) else float32(0.0))
+                p_poly = _cat_prob(d_poly, True, True)
                 if u_poly < p_poly:
                     s_mat = (mes & uint8(META_NASCENT_BIT)) == uint8(0)
                     cw_mat = (mcw >= uint8(MON_MIN)) and ((mecw & uint8(META_NASCENT_BIT)) == uint8(0))
@@ -496,9 +505,14 @@ if cuda is not None:
                             else:
                                 mccw = prod_m; eccw = uint8(0); meccw = nasc_me
                             acted = True
-                            l_poly += int32(1)
+                            if d_poly == uint8(0):
+                                l_poly_d0 += int32(1)
+                            elif d_poly == uint8(1):
+                                l_poly_d1 += int32(1)
+                            else:
+                                l_poly_d2 += int32(1)
 
-            # ---- Reaction 3: Strictly Segregated Ligation (LOCK_LIG, E_bond=3) ----
+            # ---- Reaction 3: Strictly Segregated Ligation (LOCK_LIG, E_bond=3, d<=2 gradient) ----
             if not acted and es >= uint8(E_BOND):
                 n_int_bonds = (
                     (uint8(1) if bonded_cw else uint8(0))
@@ -508,7 +522,7 @@ if cuda is not None:
                 )
                 if n_int_bonds < uint8(3):
                     d_lig = _popcount8(key_k ^ lock_lig_val)
-                    p_lig = _cat_prob(d_lig, is_bonded_cat)
+                    p_lig = _cat_prob(d_lig, is_bonded_cat, True)
                     if u_lig < p_lig:
                         val_s = _popcount4(bs) < _v_max(ms)
                         val_cw = _popcount4(bcw) < _v_max(mcw)
@@ -570,11 +584,39 @@ if cuda is not None:
                                 bccw = uint8(bccw | ccw_nbr_bit)
                             acted = True
                             if is_tmpl:
-                                l_lig_tmpl += int32(1)
+                                if d_lig == uint8(0):
+                                    l_lt_d0 += int32(1)
+                                elif d_lig == uint8(1):
+                                    l_lt_d1 += int32(1)
+                                else:
+                                    l_lt_d2 += int32(1)
                             else:
-                                l_lig_gen += int32(1)
+                                if d_lig == uint8(0):
+                                    l_lg_d0 += int32(1)
+                                elif d_lig == uint8(1):
+                                    l_lg_d1 += int32(1)
+                                else:
+                                    l_lg_d2 += int32(1)
 
-            # ---- Reaction 4a: Lock-and-Key Foreign Bond Proteolysis (cost 1 E) ----
+            # ---- Reaction 1b (Anti-shadowing): Syntrophic Catabolism for charged catalysts (es >= 4) ----
+            if (not acted) and cat_ready and es >= uint8(4) and es < uint8(E_MAX):
+                de = uint8(sub_hi - best_lo - uint8(1))
+                new_e = int32(es) + int32(de)
+                if new_e > int32(E_MAX):
+                    new_e = int32(E_MAX)
+                es = uint8(new_e)
+                new_sub_m = uint8(best_lo + uint8(SUB_MIN))
+                if sub_pick == int32(0):
+                    mcw = new_sub_m
+                elif sub_pick == int32(1):
+                    mccw = new_sub_m
+                else:
+                    mdiag = new_sub_m
+                acted = True
+                if record_flux != int32(0) and best_ch >= int32(0):
+                    cuda.atomic.add(flux_cat_chan, (b, best_ch), int64(1))
+
+            # ---- Reaction 4a: Lock-and-Key Foreign Bond Proteolysis (STRICT d == 0, 0.3x H-H armor) ----
             if is_bonded_cat and (not acted) and es >= uint8(1):
                 has_e_cd = (bcw & cw_diag_bit_cw) != uint8(0)
                 has_e_kd = (bccw & ccw_diag_bit_ccw) != uint8(0)
@@ -588,10 +630,8 @@ if cuda is not None:
                     if has_e_cd:
                         d_bcd = _popcount8(key_k ^ lock_bond[r_cw, r_dg])
                         if d_bcd == uint8(0):
-                            p_bcd = float32(1.0)
-                        elif d_bcd == uint8(1):
                             hh_cd = (_is_hydro(mcw) != uint8(0)) and (_is_hydro(mdiag) != uint8(0))
-                            p_bcd = float32(0.075) if hh_cd else float32(0.25)
+                            p_bcd = float32(0.3) if hh_cd else float32(1.0)
                         else:
                             p_bcd = float32(0.0)
                         if u_prot < p_bcd:
@@ -600,10 +640,8 @@ if cuda is not None:
                     if (not cl_cd) and has_e_kd:
                         d_bkd = _popcount8(key_k ^ lock_bond[r_ccw, r_dg])
                         if d_bkd == uint8(0):
-                            p_bkd = float32(1.0)
-                        elif d_bkd == uint8(1):
                             hh_kd = (_is_hydro(mccw) != uint8(0)) and (_is_hydro(mdiag) != uint8(0))
-                            p_bkd = float32(0.075) if hh_kd else float32(0.25)
+                            p_bkd = float32(0.3) if hh_kd else float32(1.0)
                         else:
                             p_bkd = float32(0.0)
                         if u_prot < p_bkd:
@@ -620,7 +658,7 @@ if cuda is not None:
                         acted = True
                         l_prot += int32(1)
 
-            # ---- Reaction 4b: Lock-and-Key Unbonded Monomer Lysis (+3 E, bonds[C] != 0) ----
+            # ---- Reaction 4b: Lock-and-Key Unbonded Monomer Lysis (STRICT d == 0, 0.3x H armor) ----
             if is_bonded_cat and (not acted):
                 ub_cw = (mcw >= uint8(MON_MIN)) and (bcw == uint8(0))
                 ub_ccw = (mccw >= uint8(MON_MIN)) and (bccw == uint8(0))
@@ -631,9 +669,7 @@ if cuda is not None:
                         r_cw = uint8(mcw - uint8(MON_MIN))
                         d_lcw = _popcount8(key_k ^ lock_lyse[r_cw])
                         if d_lcw == uint8(0):
-                            p_lcw = float32(1.0)
-                        elif d_lcw == uint8(1):
-                            p_lcw = float32(0.075) if (_is_hydro(mcw) != uint8(0)) else float32(0.25)
+                            p_lcw = float32(0.3) if (_is_hydro(mcw) != uint8(0)) else float32(1.0)
                         else:
                             p_lcw = float32(0.0)
                         if u_lyse < p_lcw:
@@ -643,9 +679,7 @@ if cuda is not None:
                         r_ccw = uint8(mccw - uint8(MON_MIN))
                         d_lccw = _popcount8(key_k ^ lock_lyse[r_ccw])
                         if d_lccw == uint8(0):
-                            p_lccw = float32(1.0)
-                        elif d_lccw == uint8(1):
-                            p_lccw = float32(0.075) if (_is_hydro(mccw) != uint8(0)) else float32(0.25)
+                            p_lccw = float32(0.3) if (_is_hydro(mccw) != uint8(0)) else float32(1.0)
                         else:
                             p_lccw = float32(0.0)
                         if u_lyse < p_lccw:
@@ -844,12 +878,24 @@ if cuda is not None:
         if record_flux != int32(0):
             if l_sub_dec > int32(0):
                 cuda.atomic.add(flux_misc, (b, FLUX_SUB_DECAY), int64(l_sub_dec))
-            if l_poly > int32(0):
-                cuda.atomic.add(flux_misc, (b, FLUX_POLY), int64(l_poly))
-            if l_lig_tmpl > int32(0):
-                cuda.atomic.add(flux_misc, (b, FLUX_LIG_TMPL), int64(l_lig_tmpl))
-            if l_lig_gen > int32(0):
-                cuda.atomic.add(flux_misc, (b, FLUX_LIG_GEN), int64(l_lig_gen))
+            if l_poly_d0 > int32(0):
+                cuda.atomic.add(flux_misc, (b, FLUX_POLY_D0), int64(l_poly_d0))
+            if l_poly_d1 > int32(0):
+                cuda.atomic.add(flux_misc, (b, FLUX_POLY_D1), int64(l_poly_d1))
+            if l_poly_d2 > int32(0):
+                cuda.atomic.add(flux_misc, (b, FLUX_POLY_D2), int64(l_poly_d2))
+            if l_lt_d0 > int32(0):
+                cuda.atomic.add(flux_misc, (b, FLUX_LIG_TMPL_D0), int64(l_lt_d0))
+            if l_lt_d1 > int32(0):
+                cuda.atomic.add(flux_misc, (b, FLUX_LIG_TMPL_D1), int64(l_lt_d1))
+            if l_lt_d2 > int32(0):
+                cuda.atomic.add(flux_misc, (b, FLUX_LIG_TMPL_D2), int64(l_lt_d2))
+            if l_lg_d0 > int32(0):
+                cuda.atomic.add(flux_misc, (b, FLUX_LIG_GEN_D0), int64(l_lg_d0))
+            if l_lg_d1 > int32(0):
+                cuda.atomic.add(flux_misc, (b, FLUX_LIG_GEN_D1), int64(l_lg_d1))
+            if l_lg_d2 > int32(0):
+                cuda.atomic.add(flux_misc, (b, FLUX_LIG_GEN_D2), int64(l_lg_d2))
             if l_prot > int32(0):
                 cuda.atomic.add(flux_misc, (b, FLUX_BOND_BREAK), int64(l_prot))
             if l_lyse > int32(0):
@@ -910,6 +956,7 @@ class TCLG2GPUSimulator:
         self.d_aff_bias = cuda.to_device(np.array([p.affinity_bias for p in self.params_list], dtype=np.float32))
         self.d_unzip = cuda.to_device(np.array([p.p_unzip for p in self.params_list], dtype=np.float32))
         self.d_lig_gen = cuda.to_device(np.array([p.p_lig_gen_mult for p in self.params_list], dtype=np.float32))
+        self.d_copy_err = cuda.to_device(np.array([p.p_copy_err for p in self.params_list], dtype=np.float32))
         self.d_day_per = cuda.to_device(np.array([p.day_period for p in self.params_list], dtype=np.int32))
         self.d_drift_per = cuda.to_device(np.array([p.light_drift_period for p in self.params_list], dtype=np.int32))
 
@@ -957,6 +1004,7 @@ class TCLG2GPUSimulator:
                 self.d_aff_bias,
                 self.d_unzip,
                 self.d_lig_gen,
+                self.d_copy_err,
                 self.d_day_per,
                 self.d_drift_per,
                 np.int32(self.step_idx),

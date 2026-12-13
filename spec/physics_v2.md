@@ -59,19 +59,19 @@ For a bonded residue `C` (`bonds[C] != 0`) paired with a bonded orthogonal partn
   - `2` if `popcount(other) == 1` and perpendicular to `d_cp` (90° bend)
   - `3` if `popcount(other) >= 2` (branch node)
 - `raw_idx = (r_C << 5) | (r_P << 2) | geo` (`0..255`), `K = PERM8[raw_idx]`.
-- **Prebiotic unbonded mode (`bonds[C] == 0`):** `K_mono = PERM8[(r_C << 5) | (r_C << 2) | 0]`, active ONLY for Catabolism and Ligation at `20x` penalty (`0.05` at `d==0`, `0.015` at `d==1`, `0.0` at `d>=2`). **Template Synthesis strictly requires `bonds[C] != 0`.**
+- **Prebiotic unbonded mode (`bonds[C] == 0`):** `K_mono = PERM8[(r_C << 5) | (r_C << 2) | 0]`, active ONLY for Catabolism and Ligation at `0.05` for `d <= 1` (`0.0` at `d >= 2`). **Template Synthesis strictly requires `bonds[C] != 0`.**
 
-### 4.2 Hamming-Distance Catalytic Probability
+### 4.2 Hamming-Distance Catalytic Probability (`v2.1`)
 For bonded catalysts, $d = \text{popcount}(K \oplus \text{Lock})$:
-- $d = 0$: `1.0` (exact enzyme)
-- $d = 1$: `0.25` (proto-enzyme smooth gradient)
-- $d \ge 2$: `0.0` (high specificity)
+- **Catabolism (`LOCK_CAT`):** `d=0 -> 1.0`, `d=1 -> 0.25`, `d >= 2 -> 0.0`.
+- **Template Synthesis (`LOCK_POLY`) & Ligation (`LOCK_LIG`):** smooth proto-enzyme gradient `d=0 -> 1.0`, `d=1 -> 0.25`, `d=2 -> 0.04`, `d >= 3 -> 0.0` (14.5% active coverage; anti-shadowing gives `POLY`/`LIG` priority over `CAT` when `energy[C] >= 4`, and `CAT` priority when `energy[C] < 4`).
+- **Proteolysis (`LOCK_BOND`) & Lysis (`LOCK_LYSE`):** strict lock-and-key **`d == 0` ONLY** (`d >= 1 -> 0.0`); on `d == 0`, fires with `1.0` on polar targets and **`0.3` on hydrophobic targets** (`is_hydro(U)` for lysis; `is_hydro(A) and is_hydro(B)` for bond cleavage).
 
 ### 4.3 Deterministic Collision-Free Lock Generation (`CHEM_SEED = 20260200`)
-- `PERM8`: deterministic permutation of `0..255` from `np.random.default_rng(20260200)`.
+- `PERM8`: deterministic bijection of `0..255` from `np.random.default_rng(20260200)`.
 - **17 Core Locks (`LOCK_LIG`, `LOCK_POLY`, and 15 `LOCK_CAT[hi, lo]` for `hi - lo >= 2`):**
-  - Constructed deterministically with **strict pairwise Hamming distance $d \ge 3$** across all 17 locks (guaranteeing ZERO overlap of `d <= 1` catalytic neighborhoods!).
-  - **Prebiotic ignition guarantee:** `LOCK_LIG` is placed at `d == 1` from `K_mono(0)` and `LOCK_CAT[6, 3]` is placed at `d == 1` from `K_mono(1)`, enabling spontaneous polymerization from 0 initial bonds at `p_abiotic = 0`.
+  - Constructed deterministically with **strict pairwise Hamming distance $d \ge 3$** across all 17 locks.
+  - **Prebiotic ignition guarantee (`v2.1`):** `R0` and `R2` (`25%` of unbonded soup) sit at `d == 1` from `LOCK_LIG`; `R1` and `R3` (`25%` of unbonded soup) sit at `d == 1` from `LOCK_CAT[6, 3]` and `LOCK_CAT[6, 2]`, enabling spontaneous prebiotic polymerization from 0 bonds at `p_abiotic = 0`.
 - **Predation Locks (`LOCK_LYSE[8]` and `LOCK_BOND[36]`):**
   - `LOCK_LYSE[0..7]`: 8 locks with pairwise $d \ge 3$ and $d \ge 2$ from `LOCK_POLY`/`LOCK_LIG`, ensuring residue-specific lock-and-key predation.
   - `LOCK_BOND[0..35]` (for unordered pairs `0 <= r1 <= r2 <= 7`): 36 distinct locks with $d \ge 2$ from `LOCK_POLY`/`LOCK_LIG`.
@@ -85,11 +85,11 @@ For bonded catalysts, $d = \text{popcount}(K \oplus \text{Lock})$:
    - On firing: `S_hi -> S_lo`, `energy[C] = min(10, energy[C] + hi - lo - 1)` ($\Delta\Phi \le -1$).
 2. **Template Synthesis (`LOCK_POLY`, STRICT `bonds[C] != 0`):**
    - Catalyst `C` contacts substrate `S_k` (`k in 0..6`) with a mature (`nascent == 0`) orthogonal residue neighbor `T` inside the 2×2 block (priority: bonded `T != C`, then `T == C`, then any mature orthogonal residue).
-   - Cost `cost = max(1, 5 - k)`. If `energy[C] >= cost` and `d(K, LOCK_POLY) <= 1`: deducts `cost`, sets `S_k -> copy(matter[T])` (with thermal error `p_copy_err(T)` producing uniform `R0..R7`), `energy = 0`, `nascent = 1`, `pair_dir = dir(S_k -> T)` ($\Delta\Phi \le -1$).
+   - Cost `cost = max(1, 5 - k)`. If `energy[C] >= cost` and `d(K, LOCK_POLY) <= 2`: deducts `cost`, sets `S_k -> copy(matter[T])` (with explicit per-world error rate `p_copy_err`, default `0.01`, independent of `T`), `energy = 0`, `nascent = 1`, `pair_dir = dir(S_k -> T)` ($\Delta\Phi \le -1$).
 3. **Strictly Segregated Ligation (`LOCK_LIG`, `E_bond = 3`):**
    - Requires `energy[C] >= 3`, `n_int_bonds < 3` (anti-2×2-brick), `V_max`, and **Anti-Crosslink** (never bonds along `pair_dir`).
    - **Priority 1 (Templated Nascent Ligation):** pairs `(A, B)` where at least one is `nascent == 1` and the bond is perpendicular to `pair_dir` (both `nascent == 1` with equal `pair_dir`, OR one `nascent == 1` and the other already bonded `bonds != 0`). Runs at full catalytic rate `1.0 * p_lig(d)`.
    - **Priority 2 (General Ligation):** pairs `(A, B)` where **BOTH are mature (`nascent[A] == 0` AND `nascent[B] == 0`)**. General ligation NEVER touches `nascent == 1` monomers, and is attenuated by the entropic effective-molarity factor `p_lig_gen_mult` (default `0.15`, per-world configurable), running at `p_lig_gen_mult * p_lig(d)`. ($\Delta\Phi = -1$).
-4. **Lock-and-Key Proteolysis & Lysis (`LOCK_BOND[r1, r2]`, `LOCK_LYSE[r]`):**
-   - **Bond Cleavage:** `C` (not incident to edge `(A, B)`, `energy[C] >= 1`) breaks `(A, B)` if `d(K, LOCK_BOND[rA, rB]) <= 1` (attenuated by `0.3x` if both `A, B` are `H` and `d == 1`), spending `1 E` ($\Delta\Phi = -3$).
-   - **Monomer Lysis:** bonded `C` (`bonds[C] != 0`) digests unbonded residue `U` (`matter[U] >= 8, bonds[U] == 0`) into `S_0` (`energy[U] = 0, meta[U] = 0`) if `d(K, LOCK_LYSE[rU]) <= 1` (attenuated by `0.3x` if `U` is `H` and `d == 1`), gaining `+3 E` capped at `10` ($\Delta\Phi \le -1$).
+4. **Lock-and-Key Proteolysis & Lysis (`LOCK_BOND[r1, r2]`, `LOCK_LYSE[r]` — STRICT `d == 0`):**
+   - **Bond Cleavage:** `C` (not incident to edge `(A, B)`, `energy[C] >= 1`) breaks `(A, B)` strictly if `d(K, LOCK_BOND[rA, rB]) == 0` (rate `0.3` if both `A, B` are `H`, else `1.0`), spending `1 E` ($\Delta\Phi = -3$).
+   - **Monomer Lysis:** bonded `C` (`bonds[C] != 0`) digests unbonded residue `U` (`matter[U] >= 8, bonds[U] == 0`) into `S_0` (`energy[U] = 0, meta[U] = 0`) strictly if `d(K, LOCK_LYSE[rU]) == 0` (rate `0.3` if `U` is `H`, else `1.0`), gaining `+3 E` capped at `10` ($\Delta\Phi \le -1$).

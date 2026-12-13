@@ -68,29 +68,63 @@ CHEM_SEED = 20260200
 
 
 def _build_quantum_chemistry(seed: int = CHEM_SEED) -> dict:
-    """Deterministically generate PERM8 and collision-free LOCK_* tables."""
+    """Deterministically generate PERM8 and collision-free LOCK_* tables (TCLG v2.1)."""
     rng = np.random.default_rng(seed)
     perm8 = rng.permutation(256).astype(np.uint8)
     k_mono = np.array([perm8[(r << 5) | (r << 2) | 0] for r in range(8)], dtype=np.uint8)
 
-    # 1. Place LOCK_LIG at d==1 from k_mono[0]
+    # 1. Place LOCK_LIG at d==1 from k_mono[0], and swap PERM8 so k_mono[2] is ALSO at d==1 from LOCK_LIG
     lock_lig = int(k_mono[0]) ^ 1
+    target_k2 = lock_lig ^ 2  # distinct from k_mono[0], also at d==1 from lock_lig
+    idx_k2 = (2 << 5) | (2 << 2) | 0
+    if int(perm8[idx_k2]) != target_k2:
+        pos_target = int(np.where(perm8 == target_k2)[0][0])
+        perm8[idx_k2], perm8[pos_target] = perm8[pos_target], perm8[idx_k2]
+    k_mono = np.array([perm8[(r << 5) | (r << 2) | 0] for r in range(8)], dtype=np.uint8)
+    assert int(POPCOUNT8[int(k_mono[0]) ^ lock_lig]) == 1
+    assert int(POPCOUNT8[int(k_mono[2]) ^ lock_lig]) == 1
 
-    # 2. Place LOCK_CAT[(6, 3)] at d==1 from k_mono[r] (preferring r=1) with d>=3 from lock_lig
+    # 2. Place LOCK_CAT[(6, 3)] at d==1 from k_mono[1] and LOCK_CAT[(6, 2)] at d==1 from k_mono[3]
+    #    with strict pairwise d >= 3 from lock_lig and from each other
     lock_cat_63 = -1
-    for r in range(1, 8):
-        for bit in range(8):
-            cand = int(k_mono[r]) ^ (1 << bit)
-            if int(POPCOUNT8[cand ^ lock_lig]) >= 3:
-                lock_cat_63 = cand
-                break
-        if lock_cat_63 >= 0:
+    for bit in range(8):
+        cand = int(k_mono[1]) ^ (1 << bit)
+        if int(POPCOUNT8[cand ^ lock_lig]) >= 3:
+            lock_cat_63 = cand
             break
+    if lock_cat_63 < 0:
+        for r in (1, 3, 4, 5, 6, 7):
+            for bit in range(8):
+                cand = int(k_mono[r]) ^ (1 << bit)
+                if int(POPCOUNT8[cand ^ lock_lig]) >= 3:
+                    lock_cat_63 = cand
+                    break
+            if lock_cat_63 >= 0:
+                break
     assert lock_cat_63 >= 0
 
-    # 3. Pack 15 more locks (LOCK_POLY + remaining 14 LOCK_CAT) with pairwise d >= 3
-    chosen = [lock_lig, lock_cat_63]
-    for attempt in range(200):
+    lock_cat_62 = -1
+    for bit in range(8):
+        cand = int(k_mono[3]) ^ (1 << bit)
+        if int(POPCOUNT8[cand ^ lock_lig]) >= 3 and int(POPCOUNT8[cand ^ lock_cat_63]) >= 3:
+            lock_cat_62 = cand
+            break
+    if lock_cat_62 < 0:
+        # Swap k_mono[3] to a key at d==1 from a valid candidate with d>=3 from lock_lig & lock_cat_63
+        for cand in range(256):
+            if int(POPCOUNT8[cand ^ lock_lig]) >= 3 and int(POPCOUNT8[cand ^ lock_cat_63]) >= 3:
+                target_k3 = cand ^ 1
+                idx_k3 = (3 << 5) | (3 << 2) | 0
+                pos_t3 = int(np.where(perm8 == target_k3)[0][0])
+                if pos_t3 not in ((0 << 5) | (0 << 2), (1 << 5) | (1 << 2), (2 << 5) | (2 << 2)):
+                    perm8[idx_k3], perm8[pos_t3] = perm8[pos_t3], perm8[idx_k3]
+                    lock_cat_62 = cand
+                    break
+    assert lock_cat_62 >= 0
+
+    # 3. Pack 14 more locks (LOCK_POLY + remaining 13 LOCK_CAT) with pairwise d >= 3
+    chosen = [lock_lig, lock_cat_63, lock_cat_62]
+    for _ in range(300):
         order = rng.permutation(256)
         cur = list(chosen)
         for c in order:
@@ -104,13 +138,14 @@ def _build_quantum_chemistry(seed: int = CHEM_SEED) -> dict:
             break
     assert len(chosen) == 17, "Failed to pack 17 core locks with pairwise d >= 3"
 
-    lock_poly = chosen[2]
+    lock_poly = chosen[3]
     # Assign LOCK_CAT[hi, lo] (indexed 0..6 x 0..6, -1 if invalid)
     lock_cat = np.full((7, 7), -1, dtype=np.int16)
     lock_cat[6, 3] = lock_cat_63
-    rem_idx = 3
+    lock_cat[6, 2] = lock_cat_62
+    rem_idx = 4
     for hi, lo in CAT_CHANNELS:
-        if (hi, lo) == (6, 3):
+        if (hi, lo) in ((6, 3), (6, 2)):
             continue
         lock_cat[hi, lo] = chosen[rem_idx]
         rem_idx += 1
@@ -187,6 +222,7 @@ class PhysicsParamsV2:
     affinity_bias: float = 0.5
     p_unzip: float = 0.01
     p_lig_gen_mult: float = 0.15
+    p_copy_err: float = 0.01
     day_period: int = 0
     light_width_frac: float = 0.35
     n_light_bands: int = 1
@@ -346,10 +382,13 @@ def _scatter(arr: np.ndarray, slot: np.ndarray, val: np.ndarray) -> None:
     np.put_along_axis(arr, slot[None, ...], val[None, ...], axis=0)
 
 
-def _cat_prob_from_dist(d: np.ndarray, is_bonded: np.ndarray) -> np.ndarray:
-    """Catalytic firing probability from Hamming distance d and bonded status."""
-    p_b = np.where(d == 0, np.float32(1.0), np.where(d == 1, np.float32(0.25), np.float32(0.0)))
-    p_u = np.where(d == 0, np.float32(0.05), np.where(d == 1, np.float32(0.015), np.float32(0.0)))
+def _cat_prob_from_dist(d: np.ndarray, is_bonded: np.ndarray, allow_d2: bool = False) -> np.ndarray:
+    """Catalytic firing probability from Hamming distance d and bonded status (TCLG v2.1)."""
+    if allow_d2:
+        p_b = np.where(d == 0, np.float32(1.0), np.where(d == 1, np.float32(0.25), np.where(d == 2, np.float32(0.04), np.float32(0.0))))
+    else:
+        p_b = np.where(d == 0, np.float32(1.0), np.where(d == 1, np.float32(0.25), np.float32(0.0)))
+    p_u = np.where(d <= 1, np.float32(0.05), np.float32(0.0))
     return np.where(is_bonded, p_b, p_u)
 
 
@@ -385,7 +424,7 @@ def step_lattice_v2(
 
     temp = np.float32(params.temperature)
     p_sub_dec = np.float32(min(1.0, 0.5 * params.temperature))
-    p_copy_err = np.float32(min(0.25, 0.5 * params.temperature))
+    p_copy_err = np.float32(params.p_copy_err)
     is_day = (params.day_period == 0) or ((t % params.day_period) < (params.day_period // 2))
     photo_eff = np.float32(params.photo_inflow if is_day else 0.0)
     p_diss = np.float32(params.p_diss)
@@ -516,22 +555,26 @@ def step_lattice_v2(
                 best_d_cat = np.where(better, d_ch, best_d_cat)
                 best_lo_cat = np.where(better, np.uint8(lo_v), best_lo_cat)
 
-        p_cat = _cat_prob_from_dist(best_d_cat, is_bonded_cat)
-        fire_cat = can_act & (~acted) & has_sub_hi & (es < E_MAX) & (u_cat < p_cat)
-        if np.any(fire_cat):
-            delta_e = np.where(fire_cat, (sub_hi - best_lo_cat - np.uint8(1)), np.uint8(0))
-            es = np.where(fire_cat, np.minimum(E_MAX, es.astype(np.int16) + delta_e).astype(np.uint8), es)
+        p_cat = _cat_prob_from_dist(best_d_cat, is_bonded_cat, allow_d2=False)
+        # Anti-shadowing (v2.1): if energy < 4, prioritize CAT first; if energy >= 4, check POLY/LIG first!
+        fire_cat_early = can_act & (~acted) & has_sub_hi & (es < np.uint8(4)) & (u_cat < p_cat)
+        if np.any(fire_cat_early):
+            delta_e = np.where(fire_cat_early, (sub_hi - best_lo_cat - np.uint8(1)), np.uint8(0))
+            es = np.where(fire_cat_early, np.minimum(E_MAX, es.astype(np.int16) + delta_e).astype(np.uint8), es)
             new_sub_m = (best_lo_cat + np.uint8(SUB_MIN)).astype(np.uint8)
-            mcw = np.where(fire_cat & sub_pick_cw, new_sub_m, mcw)
-            mccw = np.where(fire_cat & sub_pick_ccw, new_sub_m, mccw)
-            mdiag = np.where(fire_cat & sub_pick_dg, new_sub_m, mdiag)
-            acted = acted | fire_cat
+            mcw = np.where(fire_cat_early & sub_pick_cw, new_sub_m, mcw)
+            mccw = np.where(fire_cat_early & sub_pick_ccw, new_sub_m, mccw)
+            mdiag = np.where(fire_cat_early & sub_pick_dg, new_sub_m, mdiag)
+            acted = acted | fire_cat_early
             if stats is not None:
-                stats["flux_cat"] = stats.get("flux_cat", 0) + int(np.sum(fire_cat))
+                stats["flux_cat"] = stats.get("flux_cat", 0) + int(np.sum(fire_cat_early))
 
-        # ---- Reaction 2: Template Synthesis (LOCK_POLY, STRICT bonds[C] != 0) ----
+        # ---- Reaction 2: Template Synthesis (LOCK_POLY, STRICT bonds[C] != 0, d<=2 gradient) ----
         d_poly = POPCOUNT8[key_k ^ LOCK_POLY]
-        p_poly = np.where(d_poly == 0, np.float32(1.0), np.where(d_poly == 1, np.float32(0.25), np.float32(0.0)))
+        p_poly = np.where(
+            d_poly == 0, np.float32(1.0),
+            np.where(d_poly == 1, np.float32(0.25), np.where(d_poly == 2, np.float32(0.04), np.float32(0.0))),
+        )
 
         # Mature residues (matter >= 8 and nascent == 0)
         s_mat = is_mon_s & ((mes & META_NASCENT_BIT) == 0)
@@ -613,10 +656,13 @@ def step_lattice_v2(
             acted = acted | fire_poly
             if stats is not None:
                 stats["flux_poly"] = stats.get("flux_poly", 0) + int(np.sum(fire_poly))
+                stats["flux_poly_d0"] = stats.get("flux_poly_d0", 0) + int(np.sum(fire_poly & (d_poly == 0)))
+                stats["flux_poly_d1"] = stats.get("flux_poly_d1", 0) + int(np.sum(fire_poly & (d_poly == 1)))
+                stats["flux_poly_d2"] = stats.get("flux_poly_d2", 0) + int(np.sum(fire_poly & (d_poly == 2)))
 
-        # ---- Reaction 3: Strictly Segregated Ligation (LOCK_LIG, E_bond=3, Anti-Crosslink + nascent isolation) ----
+        # ---- Reaction 3: Strictly Segregated Ligation (LOCK_LIG, E_bond=3, d<=2 gradient for bonded) ----
         d_lig = POPCOUNT8[key_k ^ LOCK_LIG]
-        p_lig = _cat_prob_from_dist(d_lig, is_bonded_cat)
+        p_lig = _cat_prob_from_dist(d_lig, is_bonded_cat, allow_d2=True)
 
         n_int_bonds = (
             bonded_cw.astype(np.uint8)
@@ -701,10 +747,30 @@ def step_lattice_v2(
             bccw = np.where(can_sk, bccw | ccw_nbr_bit, bccw)
             acted = acted | fire_lig
             if stats is not None:
+                has_p2 = p2_cd | p2_kd | p2_sc | p2_sk
                 stats["flux_lig_tmpl"] = stats.get("flux_lig_tmpl", 0) + int(np.sum(has_p1))
-                stats["flux_lig_gen"] = stats.get("flux_lig_gen", 0) + int(np.sum(p2_cd | p2_kd | p2_sc | p2_sk))
+                stats["flux_lig_tmpl_d0"] = stats.get("flux_lig_tmpl_d0", 0) + int(np.sum(has_p1 & (d_lig == 0)))
+                stats["flux_lig_tmpl_d1"] = stats.get("flux_lig_tmpl_d1", 0) + int(np.sum(has_p1 & (d_lig == 1)))
+                stats["flux_lig_tmpl_d2"] = stats.get("flux_lig_tmpl_d2", 0) + int(np.sum(has_p1 & (d_lig == 2)))
+                stats["flux_lig_gen"] = stats.get("flux_lig_gen", 0) + int(np.sum(has_p2))
+                stats["flux_lig_gen_d0"] = stats.get("flux_lig_gen_d0", 0) + int(np.sum(has_p2 & (d_lig == 0)))
+                stats["flux_lig_gen_d1"] = stats.get("flux_lig_gen_d1", 0) + int(np.sum(has_p2 & (d_lig == 1)))
+                stats["flux_lig_gen_d2"] = stats.get("flux_lig_gen_d2", 0) + int(np.sum(has_p2 & (d_lig == 2)))
 
-        # ---- Reaction 4a: Lock-and-Key Foreign Bond Proteolysis (LOCK_BOND[rA, rB], cost 1 E) ----
+        # ---- Reaction 1b (Anti-shadowing): Syntrophic Catabolism for charged catalysts (es >= 4) ----
+        fire_cat_late = can_act & (~acted) & has_sub_hi & (es >= np.uint8(4)) & (es < E_MAX) & (u_cat < p_cat)
+        if np.any(fire_cat_late):
+            delta_e = np.where(fire_cat_late, (sub_hi - best_lo_cat - np.uint8(1)), np.uint8(0))
+            es = np.where(fire_cat_late, np.minimum(E_MAX, es.astype(np.int16) + delta_e).astype(np.uint8), es)
+            new_sub_m = (best_lo_cat + np.uint8(SUB_MIN)).astype(np.uint8)
+            mcw = np.where(fire_cat_late & sub_pick_cw, new_sub_m, mcw)
+            mccw = np.where(fire_cat_late & sub_pick_ccw, new_sub_m, mccw)
+            mdiag = np.where(fire_cat_late & sub_pick_dg, new_sub_m, mdiag)
+            acted = acted | fire_cat_late
+            if stats is not None:
+                stats["flux_cat"] = stats.get("flux_cat", 0) + int(np.sum(fire_cat_late))
+
+        # ---- Reaction 4a: Lock-and-Key Foreign Bond Proteolysis (STRICT d == 0, 0.3x H-H armor, cost 1 E) ----
         can_prot = is_bonded_cat & (~acted) & (es >= 1)
         has_e_cd = (bcw & cw_diag_bit_cw) != 0
         has_e_kd = (bccw & ccw_diag_bit_ccw) != 0
@@ -719,8 +785,8 @@ def step_lattice_v2(
             hh_cd = (IS_HYDRO[mcw] != 0) & (IS_HYDRO[mdiag] != 0)
             hh_kd = (IS_HYDRO[mccw] != 0) & (IS_HYDRO[mdiag] != 0)
 
-            p_bcd = np.where(d_bcd == 0, np.float32(1.0), np.where(d_bcd == 1, np.where(hh_cd, np.float32(0.075), np.float32(0.25)), np.float32(0.0)))
-            p_bkd = np.where(d_bkd == 0, np.float32(1.0), np.where(d_bkd == 1, np.where(hh_kd, np.float32(0.075), np.float32(0.25)), np.float32(0.0)))
+            p_bcd = np.where(d_bcd == 0, np.where(hh_cd, np.float32(0.3), np.float32(1.0)), np.float32(0.0))
+            p_bkd = np.where(d_bkd == 0, np.where(hh_kd, np.float32(0.3), np.float32(1.0)), np.float32(0.0))
 
             cl_cd = can_prot & has_e_cd & (u_prot < p_bcd)
             cl_kd = can_prot & (~cl_cd) & has_e_kd & (u_prot < p_bkd)
@@ -735,7 +801,7 @@ def step_lattice_v2(
             if stats is not None:
                 stats["flux_cleave_bond"] = stats.get("flux_cleave_bond", 0) + int(np.sum(fire_prot))
 
-        # ---- Reaction 4b: Lock-and-Key Unbonded Monomer Lysis (LOCK_LYSE[rU], +3 E, bonds[C] != 0) ----
+        # ---- Reaction 4b: Lock-and-Key Unbonded Monomer Lysis (STRICT d == 0, 0.3x H armor, +3 E) ----
         can_lyse = is_bonded_cat & (~acted)
         ub_cw = (mcw >= MON_MIN) & (bcw == 0)
         ub_ccw = (mccw >= MON_MIN) & (bccw == 0)
@@ -746,8 +812,8 @@ def step_lattice_v2(
             d_lcw = POPCOUNT8[key_k ^ LOCK_LYSE[r_cw]]
             d_lccw = POPCOUNT8[key_k ^ LOCK_LYSE[r_ccw]]
 
-            p_lcw = np.where(d_lcw == 0, np.float32(1.0), np.where(d_lcw == 1, np.where(IS_HYDRO[mcw] != 0, np.float32(0.075), np.float32(0.25)), np.float32(0.0)))
-            p_lccw = np.where(d_lccw == 0, np.float32(1.0), np.where(d_lccw == 1, np.where(IS_HYDRO[mccw] != 0, np.float32(0.075), np.float32(0.25)), np.float32(0.0)))
+            p_lcw = np.where(d_lcw == 0, np.where(IS_HYDRO[mcw] != 0, np.float32(0.3), np.float32(1.0)), np.float32(0.0))
+            p_lccw = np.where(d_lccw == 0, np.where(IS_HYDRO[mccw] != 0, np.float32(0.3), np.float32(1.0)), np.float32(0.0))
 
             ly_cw = can_lyse & ub_cw & (u_lyse < p_lcw)
             ly_ccw = can_lyse & (~ly_cw) & ub_ccw & (u_lyse < p_lccw)
