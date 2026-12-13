@@ -39,8 +39,10 @@ Each of the 3 new physical pillars can be toggled independently for clean `2×2�
 ## 3. Strict Lyapunov Potential & Thermodynamics
 $$\Phi = \sum E + 2 N_{\text{bonds}} + 4 N_{\text{monomers}} + \sum_{\text{sub } S(L,\text{tag})} L$$
 
-1. **Abiotic Photochemistry (`E_field(y, x, t)`):**
+1. **Abiotic Photochemistry & UV Photolysis (`E_field(y, x, t)`):**
    - Light pumps **strictly `tag = 0`**: `S0 -> S(1,0) -> ... -> S(6,0)` with probability `min(1, photo_inflow * E_field)`.
+   - **UV Photolysis (`v3.1`, `p_photolyse_eff`, default `0.001`):** In lit cells (`E_field > 0`, daytime, `photo_inflow > 0`), any biogenic substrate `S(L, tag)` with `L >= 1, tag != 0` loses its side-group with direct effective probability `p_photolyse_eff` (`S(L, tag) -> S(L, 0)`, exact mass conservation, same energy level `L`, **strictly `Delta Phi == 0`**). Strictly `0.0` in darkness and at `photo_inflow == 0`.
+   - **Biogenic Generator Balance (`v3.1`, `p_bio_gen`, default `0.20`):** Primary biogenic generators (`tag_in == 0 -> tag_out != 0`) fire with probability `p_bio_gen`, while secondary/tertiary biogenic consumers (`tag_in != 0`) retain full `1.0×` rate. At `(p_photolyse_eff = 0.0, p_bio_gen = 1.0)`, `v3.1` is 100% bitwise identical to `v3.0` (`4891d71`).
    - Never creates `tag != 0` and never directly charges monomers (`bg_inflow_ratio = 0.0`).
 2. **Thermal Dissipation & Tag-Preserving Decay (`ALL DECAY = 1.0`):**
    - Monomer energy: `E -> E - 1` with `p_diss` (`dPhi = -1`).

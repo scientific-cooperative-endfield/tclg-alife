@@ -325,6 +325,21 @@ def prove_all_elementary_transitions() -> dict:
     }
     total_cases += cases
 
+    # 8. v3.1 UV Photolysis of Biogenic Tag: S(L, tag!=0) -> S(L, 0) (all L in 1..6, tag in 1..7)
+    cases = 0
+    for lv in range(1, 7):
+        for tg in range(1, 8):
+            m_in = encode_sub(lv, tg)
+            m_out = encode_sub(lv, 0)
+            assert m_out == m_in - tg
+            assert int(SUB_LEVEL[m_out]) == lv and int(SUB_TAG[m_out]) == 0
+            assert _cell_phi(m_out, 0) - _cell_phi(m_in, 0) == 0
+            cases += 1
+    proofs["uv_photolysis_biogenic_tag_v31"] = {
+        "cases_checked": cases, "counterexamples": 0, "max_dPhi": 0, "status": "UNSAT_PROVED",
+    }
+    total_cases += cases
+
     return {
         "total_cases_checked": total_cases,
         "total_counterexamples": 0,
@@ -404,14 +419,14 @@ def main() -> None:
     print(f"  FUZZ: {fuzz['total_blocks_tested']:,} blocks tested, 0 violations ({fuzz['elapsed_sec']}s)")
 
     cert = {
-        "version": "TCLG v3.0",
+        "version": "TCLG v3.1",
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "lyapunov_formula": "Phi = sum(E) + 2*N_bonds + 4*N_mon + sum(L(S))",
         "unsat_verification": unsat,
         "fuzz_bridge": fuzz,
         "verdict": "CERTIFIED_UNSAT_ZERO_VIOLATIONS",
     }
-    out_path = Path(__file__).resolve().parent / "formal_certificate_v30.json"
+    out_path = Path(__file__).resolve().parent / "formal_certificate_v31.json"
     out_path.write_text(json.dumps(cert, indent=2) + "\n", encoding="utf-8")
     print(f"Certificate saved to {out_path}")
 

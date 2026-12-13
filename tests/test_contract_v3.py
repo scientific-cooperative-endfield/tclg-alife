@@ -296,3 +296,62 @@ def test_9_spontaneous_prebiotic_start_zero_bonds():
     assert stats.get("flux_cat_abio", 0) > 0, "No abiotic catabolism occurred"
     assert stats.get("flux_lig_gen_prebio", 0) > 0, "No prebiotic ligation occurred"
     assert int(np.sum(POPCOUNT4[st.bonds])) > 0, "No bonds formed from 0-bond start"
+
+
+def test_10_photolyse_dark_zero_and_lyapunov():
+    """v3.1 UV photolysis: 0 in darkness and at photo_inflow=0; in lit cells S(L,tag)->S(L,0) with dPhi==0."""
+    # Case A: photo_inflow == 0 -> strictly 0 photolysis even with high p_photolyse_eff
+    ef_lit = np.ones((16, 16), dtype=np.float32)
+    st_dark_inflow = init_lattice_v3(2, 16, 16, seed=111, substrate_density=0.5, monomer_density=0.0, e_field=ef_lit)
+    sub_m = (st_dark_inflow.matter >= 1) & (st_dark_inflow.matter <= SUB_MAX)
+    st_dark_inflow.matter[sub_m] = encode_sub(4, 5)
+    st_dark_inflow_stats: dict[str, int] = {}
+    p0 = PhysicsParamsV3(temperature=0.0, photo_inflow=0.0, p_diss=0.0, p_diff=0.0, p_photolyse_eff=0.5)
+    for _ in range(10):
+        step_lattice_v3(st_dark_inflow, p0, seed=11, stats=st_dark_inflow_stats)
+    assert st_dark_inflow_stats.get("flux_photolyse", 0) == 0
+    assert int(np.sum(SUB_TAG[st_dark_inflow.matter] == 5)) == int(np.sum(sub_m))
+
+    # Case B: dark zone (e_field == 0) with photo_inflow > 0 -> strictly 0 photolysis
+    ef_dark = np.zeros((16, 16), dtype=np.float32)
+    st_dark_zone = init_lattice_v3(2, 16, 16, seed=112, substrate_density=0.5, monomer_density=0.0, e_field=ef_dark)
+    sub_m2 = (st_dark_zone.matter >= 1) & (st_dark_zone.matter <= SUB_MAX)
+    st_dark_zone.matter[sub_m2] = encode_sub(4, 3)
+    st_dz_stats: dict[str, int] = {}
+    p_lit = PhysicsParamsV3(temperature=0.0, photo_inflow=0.20, p_diss=0.0, p_diff=0.0, p_photolyse_eff=0.5)
+    for _ in range(10):
+        step_lattice_v3(st_dark_zone, p_lit, seed=12, stats=st_dz_stats)
+    assert st_dz_stats.get("flux_photolyse", 0) == 0
+
+    # Case C: lit zone with photo_inflow > 0, S(6, tag!=0) -> S(6, 0) preserves L=6, mass, and dPhi == 0
+    # (Use L=6 so S(6,0) cannot be pumped further upward, isolating pure photolysis dPhi == 0!)
+    st_lit = init_lattice_v3(2, 16, 16, seed=113, substrate_density=0.5, monomer_density=0.0, e_field=ef_lit)
+    sub_m3 = (st_lit.matter >= 1) & (st_lit.matter <= SUB_MAX)
+    st_lit.matter[sub_m3] = encode_sub(6, 7)
+    mass0 = np.sum(st_lit.matter > 0, axis=(1, 2))
+    phi0 = compute_lyapunov_v3(st_lit)
+    lit_stats: dict[str, int] = {}
+    for _ in range(10):
+        step_lattice_v3(st_lit, p_lit, seed=13, stats=lit_stats)
+    _check_all_invariants(st_lit, mass0)
+    assert lit_stats.get("flux_photolyse", 0) > 0
+    assert np.array_equal(compute_lyapunov_v3(st_lit), phi0), "UV photolysis changed Phi!"
+    assert int(np.sum(st_lit.matter == encode_sub(6, 0))) > 0
+
+
+def test_11_v30_exact_compat():
+    """At (p_photolyse_eff=0.0, p_bio_gen=1.0), v3.1 is 100% bitwise identical to v3.0 (4891d71)."""
+    import hashlib
+    st = init_lattice_v3(2, 16, 16, seed=31415, init_sub_level=4)
+    rng = np.random.default_rng(27182)
+    sub = (st.matter >= 2) & (st.matter <= SUB_MAX)
+    st.matter[sub] = (2 + rng.integers(0, 6, size=int(sub.sum())) * 8 + rng.integers(0, 8, size=int(sub.sum()))).astype(np.uint8)
+    st.energy[st.matter >= MON_MIN] = 6
+    p = PhysicsParamsV3(
+        temperature=0.005, photo_inflow=0.25, enable_bio_tags=1, enable_k12=1, enable_stokes_mem=1,
+        p_photolyse_eff=0.0, p_bio_gen=1.0,
+    )
+    for _ in range(30):
+        step_lattice_v3(st, p, seed=99)
+    h = hashlib.sha256(st.matter.tobytes() + st.bonds.tobytes() + st.energy.tobytes() + st.meta.tobytes()).hexdigest()
+    assert h == "66c19055bf1a9a49265c8ad180f3bfcbdeed085eb21de5678b9e77eb85049ef4"

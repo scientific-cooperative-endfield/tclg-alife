@@ -67,7 +67,8 @@ FLUX_LIG_GEN_PREBIO = 11
 FLUX_LIG_GEN_BONDED = 12
 FLUX_BOND_BREAK = 13
 FLUX_LYSE = 14
-NUM_FLUX_V3 = 15
+FLUX_PHOTOLYSE = 15
+NUM_FLUX_V3 = 16
 
 FLUX_NAMES_V3 = (
     "flux_sub_decay",
@@ -85,6 +86,7 @@ FLUX_NAMES_V3 = (
     "flux_lig_gen_bonded",
     "flux_bond_break",
     "flux_lyse",
+    "flux_photolyse",
 )
 
 
@@ -213,6 +215,7 @@ if cuda is not None:
         hydro_bar_arr, aff_arr, p_unzip_arr, p_lig_gen_arr, p_copy_err_arr,
         day_period_arr, drift_period_arr, disable_pred_arr,
         en_bio_arr, en_k12_arr, en_stokes_arr, stokes_alpha_arr,
+        p_photolyse_arr, p_bio_gen_arr,
         # Chemistry lookup tables
         perm8, cat_hi, cat_lo, cat_lock, lock_poly_v, lock_lig_v,
         lock_fine_poly_v, lock_fine_lig_v,
@@ -300,6 +303,8 @@ if cuda is not None:
         use_k12 = en_k12_arr[b] != 0
         use_stokes = en_stokes_arr[b] != 0
         stokes_a = stokes_alpha_arr[b]
+        p_photolyse = p_photolyse_arr[b]
+        p_bio_gen = p_bio_gen_arr[b]
 
         # Local passive flux counters
         c_sub_dec = uint32(0)
@@ -317,6 +322,7 @@ if cuda is not None:
         c_lig_bonded = uint32(0)
         c_bbrk = uint32(0)
         c_lyse = uint32(0)
+        c_photolyse = uint32(0)
 
         # ------------------------------------------------------------------
         # Sub-phase 1: Abiotic Photochemistry (tag=0 ONLY), Dissipation & Tag-Preserving Relaxation
@@ -336,9 +342,14 @@ if cuda is not None:
                     if u_photo < p_pmp:
                         ms = uint8(2)
                 elif ms >= uint8(2) and ms <= uint8(SUB_MAX):
-                    if _sub_tag(ms) == uint8(0) and _sub_level(ms) < uint8(6):
+                    tg_s = _sub_tag(ms)
+                    if tg_s == uint8(0) and _sub_level(ms) < uint8(6):
                         if u_photo < p_pmp:
                             ms = uint8(ms + 8)
+                    elif tg_s != uint8(0) and p_photolyse > float32(0.0) and efs > float32(0.0):
+                        if u_photo < p_photolyse:
+                            ms = uint8(ms - tg_s)
+                            c_photolyse += uint32(1)
 
             if es > uint8(0) and u_diss < p_diss:
                 es = uint8(es - 1)
@@ -469,8 +480,9 @@ if cuda is not None:
                     elif l_dg == b_lhi and t_dg == b_tin:
                         bio_slot = 2
                     if bio_slot >= 0:
-                        bio_ready = True
-                        bio_hi = b_lhi; bio_lo = b_llo; bio_tin = b_tin; bio_tout = b_tout
+                        if not (b_tin == uint8(0) and b_tout != uint8(0)) or (u_cat < p_bio_gen):
+                            bio_ready = True
+                            bio_hi = b_lhi; bio_lo = b_llo; bio_tin = b_tin; bio_tout = b_tout
 
             hi_cw = l_cw if (l_cw >= uint8(2) and t_cw == uint8(0)) else uint8(0)
             hi_ccw = l_ccw if (l_ccw >= uint8(2) and t_ccw == uint8(0)) else uint8(0)
@@ -1049,6 +1061,8 @@ if cuda is not None:
             cuda.atomic.add(flux_out, (b, FLUX_BOND_BREAK), c_bbrk)
         if c_lyse != uint32(0):
             cuda.atomic.add(flux_out, (b, FLUX_LYSE), c_lyse)
+        if c_photolyse != uint32(0):
+            cuda.atomic.add(flux_out, (b, FLUX_PHOTOLYSE), c_photolyse)
 
 
 class TCLG3GPUSimulator:
@@ -1130,6 +1144,8 @@ class TCLG3GPUSimulator:
         self.d_en_k12 = _u8("enable_k12")
         self.d_en_stokes = _u8("enable_stokes_mem")
         self.d_stokes_a = _f32("stokes_alpha")
+        self.d_pphotolyse = _f32("p_photolyse_eff")
+        self.d_pbiogen = _f32("p_bio_gen")
 
         # Upload chemistry tables
         cat_lock_arr = np.array([int(ch["LOCK_CAT"][hi, lo]) for hi, lo in CAT_CHANNELS], dtype=np.uint8)
@@ -1168,6 +1184,7 @@ class TCLG3GPUSimulator:
                 self.d_hbar, self.d_aff, self.d_punzip, self.d_pliggen, self.d_pcerr,
                 self.d_dayp, self.d_driftp, self.d_dpred,
                 self.d_en_bio, self.d_en_k12, self.d_en_stokes, self.d_stokes_a,
+                self.d_pphotolyse, self.d_pbiogen,
                 self.d_perm8, self.d_cat_hi, self.d_cat_lo, self.d_cat_lock,
                 self.lock_poly_v, self.lock_lig_v, self.lock_fine_poly_v, self.lock_fine_lig_v,
                 self.d_lyse8, self.d_bond8,

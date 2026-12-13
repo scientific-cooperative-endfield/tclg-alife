@@ -310,11 +310,13 @@ class PhysicsParamsV3:
     n_light_bands: int = 2
     light_drift_period: int = 0
     disable_predation: bool = False
-    # 3 Toggleable Pillars (v3.0)
+    # 3 Toggleable Pillars (v3.0) + v3.1 Kinetic Balance
     enable_bio_tags: int = 1
     enable_k12: int = 1
     enable_stokes_mem: int = 1
     stokes_alpha: float = 2.0
+    p_photolyse_eff: float = 0.001
+    p_bio_gen: float = 0.20
 
 
 @dataclass
@@ -550,6 +552,8 @@ def step_lattice_v3(
     p_copy_err_base = np.float32(params.p_copy_err)
     is_day = (params.day_period == 0) or ((t % params.day_period) < (params.day_period // 2))
     photo_eff = np.float32(params.photo_inflow if is_day else 0.0)
+    p_photolyse = np.float32(params.p_photolyse_eff)
+    p_bio_gen = np.float32(params.p_bio_gen)
     p_diss = np.float32(params.p_diss)
     hydro_bar = np.float32(params.hydro_barrier)
 
@@ -569,6 +573,13 @@ def step_lattice_v3(
             can_pump = is_abio_pumpable & (u_photo < np.minimum(np.float32(1.0), photo_eff * efs))
             next_abio = np.where(ms == SUB_ASH, np.uint8(2), ms + np.uint8(8))
             ms = np.where(can_pump, next_abio, ms)
+            # v3.1 UV Photolysis of biogenic tag in lit cells: S(L, tag!=0) -> S(L, 0) (Delta Phi == 0)
+            if p_photolyse > 0.0:
+                is_bio_lit = (ms >= 2) & (ms <= SUB_MAX) & (SUB_TAG[ms] != 0) & (efs > 0.0)
+                do_pl = is_bio_lit & (u_photo < p_photolyse)
+                ms = np.where(do_pl, (ms - SUB_TAG[ms]).astype(np.uint8), ms)
+                if stats is not None:
+                    stats["flux_photolyse"] = stats.get("flux_photolyse", 0) + int(np.sum(do_pl))
 
         lose_e = (es > 0) & (u_diss < p_diss)
         es = np.where(lose_e, es - np.uint8(1), es)
@@ -691,7 +702,9 @@ def step_lattice_v3(
             bm_ccw = has_bio_enz & (~bm_cw) & (l_ccw == b_lhi) & (t_ccw == b_tin)
             bm_dg = has_bio_enz & (~bm_cw) & (~bm_ccw) & (l_dg == b_lhi) & (t_dg == b_tin)
             bio_pick_cw = bm_cw; bio_pick_ccw = bm_ccw; bio_pick_dg = bm_dg
-            bio_ready = (bm_cw | bm_ccw | bm_dg) & (es < E_MAX)
+            is_bio_gen_enz = (b_tin == 0) & (b_tout != 0)
+            bio_rate_ok = (~is_bio_gen_enz) | (u_cat < p_bio_gen)
+            bio_ready = (bm_cw | bm_ccw | bm_dg) & (es < E_MAX) & bio_rate_ok
             bio_hi = b_lhi; bio_lo = b_llo; bio_tin = b_tin; bio_tout = b_tout
 
         # Abiotic catabolism (tag == 0, highest L >= 2)

@@ -1,0 +1,78 @@
+{
+  "version": "TCLG v3.1",
+  "timestamp_utc": "2026-12-13T07:57:41Z",
+  "lyapunov_formula": "Phi = sum(E) + 2*N_bonds + 4*N_mon + sum(L(S))",
+  "unsat_verification": {
+    "total_cases_checked": 26970,
+    "total_counterexamples": 0,
+    "elapsed_sec": 0.132,
+    "proofs": {
+      "thermal_dissipation_and_sub_relax": {
+        "cases_checked": 58,
+        "counterexamples": 0,
+        "max_dPhi": -1,
+        "status": "UNSAT_PROVED"
+      },
+      "thermal_bond_break_and_monomer_decay": {
+        "cases_checked": 8280,
+        "counterexamples": 0,
+        "max_dPhi": -2,
+        "status": "UNSAT_PROVED"
+      },
+      "catabolism_abio_and_bio12": {
+        "cases_checked": 12133,
+        "counterexamples": 0,
+        "max_dPhi": -1,
+        "status": "UNSAT_PROVED"
+      },
+      "polymerization_poly_all_sub_tags": {
+        "cases_checked": 438,
+        "counterexamples": 0,
+        "max_dPhi": -1,
+        "status": "UNSAT_PROVED"
+      },
+      "ligation_lig_anti_brick": {
+        "cases_checked": 5696,
+        "counterexamples": 0,
+        "max_dPhi": -1,
+        "status": "UNSAT_PROVED"
+      },
+      "predation_bond_break_and_lysis": {
+        "cases_checked": 131,
+        "counterexamples": 0,
+        "max_dPhi": -1,
+        "status": "UNSAT_PROVED"
+      },
+      "transport_pivot_kink_semipermeable_h": {
+        "cases_checked": 192,
+        "counterexamples": 0,
+        "max_dPhi": 0,
+        "status": "UNSAT_PROVED"
+      },
+      "uv_photolysis_biogenic_tag_v31": {
+        "cases_checked": 42,
+        "counterexamples": 0,
+        "max_dPhi": 0,
+        "status": "UNSAT_PROVED"
+      }
+    }
+  },
+  "fuzz_bridge": {
+    "total_blocks_tested": 224000,
+    "total_violations": 0,
+    "elapsed_sec": 8.287,
+    "modes": {
+      "mode_000": {
+        "blocks_tested": 112000,
+        "violations": 0,
+        "status": "PASS"
+      },
+      "mode_111": {
+        "blocks_tested": 112000,
+        "violations": 0,
+        "status": "PASS"
+      }
+    }
+  },
+  "verdict": "CERTIFIED_UNSAT_ZERO_VIOLATIONS"
+}
