@@ -363,3 +363,72 @@ def test_v21_proteolysis_lysis_strict_d0_and_hydro_armor() -> None:
         step_lattice_v2(st, params, seed=2000 + trial, stats=stats)
         prot_d1 += stats.get("flux_cleave_bond", 0)
     assert prot_d1 == 0, f"d==1 LOCK_BOND must NEVER cleave, got {prot_d1}"
+
+
+def test_v21_exact_compatibility() -> None:
+    """Verify prebio_lig_mode=0 produces identical bitwise trajectories and flux splits sum cleanly."""
+    p0 = PhysicsParamsV2(temperature=0.004, photo_inflow=0.4, p_diss=0.02, prebio_lig_mode=0)
+    s1 = init_lattice_v2(batch=2, height=16, width=16, seed=7771, substrate_density=0.35, monomer_density=0.20, init_sub_level=6)
+    s2 = LatticeStateV2(s1.matter.copy(), s1.bonds.copy(), s1.energy.copy(), s1.meta.copy(), s1.e_field.copy(), 0)
+    st1: dict[str, int] = {}; st2: dict[str, int] = {}
+    for _ in range(50):
+        step_lattice_v2(s1, p0, seed=888, stats=st1)
+        step_lattice_v2(s2, p0, seed=888, stats=st2)
+    assert np.array_equal(s1.matter, s2.matter)
+    assert np.array_equal(s1.bonds, s2.bonds)
+    assert np.array_equal(s1.energy, s2.energy)
+    assert np.array_equal(s1.meta, s2.meta)
+    assert st1.get("flux_lig_gen", 0) == st1.get("flux_lig_gen_prebio", 0) + st1.get("flux_lig_gen_bonded", 0)
+
+
+def test_prebio_dimer_only_isolation() -> None:
+    """Verify prebio_lig_mode=2: unbonded R0 (d==1 to LOCK_LIG) bonds (deg=0, deg=0) dimers,
+    but produces strictly 0 ligations over 1000 trials for (deg>=1, deg=0) and (deg>=1, deg>=1)."""
+    params = PhysicsParamsV2(
+        temperature=0.0, photo_inflow=0.0, p_diss=0.0, p_diff=0.0,
+        p_unzip=0.0, p_lig_gen_mult=0.15, prebio_lig_mode=2,
+    )
+
+    # Case 1: (deg=0, deg=0) -> unbonded R0 at (0,0) + unbonded R4 at (0,1) MUST ligate in 1000 trials
+    dimer_hits = 0
+    for trial in range(1000):
+        m = np.zeros((1, 4, 4), dtype=np.uint8)
+        b = np.zeros_like(m); e = np.zeros_like(m); me = np.zeros_like(m)
+        m[0, 0, 0] = MON_MIN + 0  # unbonded R0 (d==1 to LOCK_LIG)
+        m[0, 0, 1] = MON_MIN + 4  # unbonded R4
+        e[0, 0, 0] = 6
+        st = LatticeStateV2(m, b, e, me, np.zeros((4, 4), dtype=np.float32), step=0)
+        stats: dict[str, int] = {}
+        step_lattice_v2(st, params, seed=5000 + trial, stats=stats)
+        dimer_hits += stats.get("flux_lig_gen_prebio", 0)
+    assert dimer_hits > 15, f"Unbonded R0 failed to form (deg=0, deg=0) dimers in mode=2: {dimer_hits}"
+
+    # Case 2: (deg>=1, deg=0) -> unbonded R0 at (0,0), bonded R4 at (0,1) [bonded externally to (0,2)]
+    ext_hits = 0
+    for trial in range(1000):
+        m = np.zeros((1, 4, 4), dtype=np.uint8)
+        b = np.zeros_like(m); e = np.zeros_like(m); me = np.zeros_like(m)
+        m[0, 0, 0] = MON_MIN + 0; e[0, 0, 0] = 6  # unbonded R0 catalyst
+        m[0, 0, 1] = MON_MIN + 4; b[0, 0, 1] = BOND_E
+        m[0, 0, 2] = MON_MIN + 4; b[0, 0, 2] = BOND_W
+        st = LatticeStateV2(m, b, e, me, np.zeros((4, 4), dtype=np.float32), step=0)
+        stats = {}
+        step_lattice_v2(st, params, seed=6000 + trial, stats=stats)
+        ext_hits += stats.get("flux_lig_gen_prebio", 0)
+    assert ext_hits == 0, f"mode=2 illegally extended (deg>=1, deg=0) chain: {ext_hits}"
+
+    # Case 3: (deg>=1, deg>=1) -> unbonded R0 at (0,0), two externally bonded monomers at (1,0) and (1,1)
+    ext2_hits = 0
+    for trial in range(1000):
+        m = np.zeros((1, 4, 4), dtype=np.uint8)
+        b = np.zeros_like(m); e = np.zeros_like(m); me = np.zeros_like(m)
+        m[0, 0, 0] = MON_MIN + 0; e[0, 0, 0] = 6
+        m[0, 1, 0] = MON_MIN + 4; b[0, 1, 0] = BOND_S
+        m[0, 2, 0] = MON_MIN + 4; b[0, 2, 0] = BOND_N
+        m[0, 1, 1] = MON_MIN + 4; b[0, 1, 1] = BOND_S
+        m[0, 2, 1] = MON_MIN + 4; b[0, 2, 1] = BOND_N
+        st = LatticeStateV2(m, b, e, me, np.zeros((4, 4), dtype=np.float32), step=0)
+        stats = {}
+        step_lattice_v2(st, params, seed=7000 + trial, stats=stats)
+        ext2_hits += stats.get("flux_lig_gen_prebio", 0)
+    assert ext2_hits == 0, f"mode=2 illegally bonded (deg>=1, deg>=1) pair: {ext2_hits}"

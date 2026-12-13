@@ -136,32 +136,39 @@ def main() -> None:
     rng = np.random.default_rng(20261)
     h, w = 20, 20
 
-    # ---- Control 1: Autotrophic Replicator (LOCK_CAT[6,3] + LOCK_POLY + LOCK_LIG) ----
-    print("=== Control 1: Autotrophic Replicator (LOCK_CAT[6,3] + LOCK_POLY + LOCK_LIG) ===")
+    # ---- Control 1: Autotrophic Replicator across prebio_lig_mode = 0, 1, 2 ----
+    print("=== Control 1: Autotrophic Replicator (LOCK_CAT[6,3] + LOCK_POLY + LOCK_LIG) across mode=0,1,2 ===")
     d1, res1, geo1 = find_4mer_fold(int(LOCK_CAT[6, 3]), int(LOCK_POLY), int(LOCK_LIG))
     b_sz = 4
-    m1 = np.zeros((b_sz, h, w), dtype=np.uint8)
-    m1[rng.random((b_sz, h, w)) < 0.55] = SUB_MAX  # S6 lit soup
-    bo1 = np.zeros_like(m1); en1 = np.zeros_like(m1); me1 = np.zeros_like(m1)
+    m1_base = np.zeros((b_sz, h, w), dtype=np.uint8)
+    m1_base[rng.random((b_sz, h, w)) < 0.55] = SUB_MAX
+    bo1_base = np.zeros_like(m1_base); en1_base = np.zeros_like(m1_base); me1_base = np.zeros_like(m1_base)
     for b in range(b_sz):
-        place_4mer(m1, bo1, en1, b, 6, 8, res1, geo1, init_e=8)
-        place_4mer(m1, bo1, en1, b, 10, 8, res1, geo1, init_e=8)
-        place_4mer(m1, bo1, en1, b, 10, 12, res1, geo1, init_e=8)
-    st1 = LatticeStateV2(m1, bo1, en1, me1, np.ones((h, w), dtype=np.float32), 0)
-    p1 = PhysicsParamsV2(temperature=0.001, photo_inflow=0.6, p_diss=0.02, p_unzip=0.01)
-    s1: dict[str, int] = {}
-    for _ in range(1000):
-        step_lattice_v2(st1, p1, seed=1111, stats=s1)
-    mons1 = [int(np.sum(st1.matter[b] >= MON_MIN)) for b in range(b_sz)]
-    bnds1 = [int(np.sum(np.unpackbits(st1.bonds[b]))) // 2 for b in range(b_sz)]
-    lt = s1.get("flux_lig_tmpl", 0); lg = s1.get("flux_lig_gen", 0)
-    bndt = 100.0 * lt / max(1, lt + lg)
+        place_4mer(m1_base, bo1_base, en1_base, b, 6, 8, res1, geo1, init_e=8)
+        place_4mer(m1_base, bo1_base, en1_base, b, 10, 8, res1, geo1, init_e=8)
+        place_4mer(m1_base, bo1_base, en1_base, b, 10, 12, res1, geo1, init_e=8)
     print(f"  4-mer {res1} geo={geo1} d={d1} (start=12 mon, 9 bnd)")
-    print(f"  After 1000 steps: mean_mon={np.mean(mons1):.1f} (per world {mons1}), mean_bnd={np.mean(bnds1):.1f} ({bnds1})")
-    print(f"  Fluxes: cat={s1.get('flux_cat',0)}, poly={s1.get('flux_poly',0)}, lig_tmpl={lt} (bndT={bndt:.1f}% vs gen={lg})")
-    assert np.mean(mons1) >= 30.0 and np.mean(bnds1) >= 6.0, "Autotroph failed to replicate!"
-    assert s1.get("flux_poly", 0) >= 100 and lt >= 1, "Templated synthesis/ligation failed!"
-    print("  CONTROL 1 PASSED!")
+    for pmode in (0, 1, 2):
+        st1 = LatticeStateV2(m1_base.copy(), bo1_base.copy(), en1_base.copy(), me1_base.copy(), np.ones((h, w), dtype=np.float32), 0)
+        p1 = PhysicsParamsV2(temperature=0.001, photo_inflow=0.6, p_diss=0.02, p_unzip=0.01, prebio_lig_mode=pmode)
+        s1: dict[str, int] = {}
+        for _ in range(1000):
+            step_lattice_v2(st1, p1, seed=1111, stats=s1)
+        mons1 = [int(np.sum(st1.matter[b] >= MON_MIN)) for b in range(b_sz)]
+        bnds1 = [int(np.sum(np.unpackbits(st1.bonds[b]))) // 2 for b in range(b_sz)]
+        lt = s1.get("flux_lig_tmpl", 0)
+        lgp = s1.get("flux_lig_gen_prebio", 0)
+        lgb = s1.get("flux_lig_gen_bonded", 0)
+        bndt_tot = 100.0 * lt / max(1, lt + lgp + lgb)
+        bndt_bnd = 100.0 * lt / max(1, lt + lgb)
+        print(
+            f"  mode={pmode}: mean_mon={np.mean(mons1):4.1f}, mean_bnd={np.mean(bnds1):4.1f} | "
+            f"poly={s1.get('flux_poly',0)}, ligT={lt}, ligG_pre={lgp}, ligG_bnd={lgb} | "
+            f"bndT_total={bndt_tot:4.1f}%, bndT_bonded={bndt_bnd:4.1f}%"
+        )
+        assert np.mean(mons1) >= 30.0 and np.mean(bnds1) >= 6.0, f"Autotroph failed at mode={pmode}!"
+        assert s1.get("flux_poly", 0) >= 100 and lt >= 1, f"Templated synthesis/ligation failed at mode={pmode}!"
+    print("  CONTROL 1 (modes 0, 1, 2) PASSED!")
 
     # ---- Control 2: Syntrophic Waste-Eater (LOCK_CAT[3,0] in darkness: S3 waste vs S6 & S0) ----
     print("\n=== Control 2: Syntrophic Waste-Eater (LOCK_CAT[3,0] in darkness: S3 waste vs S6 vs S0) ===")

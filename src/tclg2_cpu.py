@@ -222,6 +222,7 @@ class PhysicsParamsV2:
     affinity_bias: float = 0.5
     p_unzip: float = 0.01
     p_lig_gen_mult: float = 0.15
+    prebio_lig_mode: int = 0
     p_copy_err: float = 0.01
     day_period: int = 0
     light_width_frac: float = 0.35
@@ -716,14 +717,28 @@ def step_lattice_v2(
             has_p1 = p1_cd | p1_kd | p1_sc | p1_sk
 
             # Priority 2: STRICTLY mature-only general ligation (BOTH nascent == 0!)
-            # Attenuated by entropic effective-molarity barrier p_lig_gen_mult for bonded catalysts
-            # (unbonded prebiotic monomers already carry the 20x solution penalty in p_lig)
-            gen_mult = np.where(is_bonded_cat, np.float32(params.p_lig_gen_mult), np.float32(1.0))
-            gen_ok = u_lig < (p_lig * gen_mult)
-            g_cd = ok_cd & gen_ok & (~n_cw) & (~n_dg)
-            g_kd = ok_kd & gen_ok & (~n_ccw) & (~n_dg)
-            g_sc = ok_sc & gen_ok & (~n_s) & (~n_cw)
-            g_sk = ok_sk & gen_ok & (~n_s) & (~n_ccw)
+            # Bonded catalysts use p_lig_gen_mult; unbonded prebiotic catalysts follow prebio_lig_mode:
+            #   0: 1.0x for all pairs (exact v2.1)
+            #   1: 1.0x for dimers (degA==0 & degB==0), p_lig_gen_mult for chain extension
+            #   2: 1.0x for dimers ONLY, 0.0 for chain extension
+            lgm = np.float32(params.p_lig_gen_mult)
+            pmode = int(params.prebio_lig_mode)
+            if pmode == 0:
+                gen_mult = np.where(is_bonded_cat, lgm, np.float32(1.0))
+                g_cd = ok_cd & (u_lig < (p_lig * gen_mult)) & (~n_cw) & (~n_dg)
+                g_kd = ok_kd & (u_lig < (p_lig * gen_mult)) & (~n_ccw) & (~n_dg)
+                g_sc = ok_sc & (u_lig < (p_lig * gen_mult)) & (~n_s) & (~n_cw)
+                g_sk = ok_sk & (u_lig < (p_lig * gen_mult)) & (~n_s) & (~n_ccw)
+            else:
+                ext_mult = lgm if pmode == 1 else np.float32(0.0)
+                m_cd = np.where(is_bonded_cat, lgm, np.where((bcw == 0) & (bdiag == 0), np.float32(1.0), ext_mult))
+                m_kd = np.where(is_bonded_cat, lgm, np.where((bccw == 0) & (bdiag == 0), np.float32(1.0), ext_mult))
+                m_sc = np.where(is_bonded_cat, lgm, np.where((bs == 0) & (bcw == 0), np.float32(1.0), ext_mult))
+                m_sk = np.where(is_bonded_cat, lgm, np.where((bs == 0) & (bccw == 0), np.float32(1.0), ext_mult))
+                g_cd = ok_cd & (u_lig < (p_lig * m_cd)) & (~n_cw) & (~n_dg)
+                g_kd = ok_kd & (u_lig < (p_lig * m_kd)) & (~n_ccw) & (~n_dg)
+                g_sc = ok_sc & (u_lig < (p_lig * m_sc)) & (~n_s) & (~n_cw)
+                g_sk = ok_sk & (u_lig < (p_lig * m_sk)) & (~n_s) & (~n_ccw)
 
             p2_cd = (~has_p1) & g_cd
             p2_kd = (~has_p1) & (~p2_cd) & g_kd
@@ -753,6 +768,8 @@ def step_lattice_v2(
                 stats["flux_lig_tmpl_d1"] = stats.get("flux_lig_tmpl_d1", 0) + int(np.sum(has_p1 & (d_lig == 1)))
                 stats["flux_lig_tmpl_d2"] = stats.get("flux_lig_tmpl_d2", 0) + int(np.sum(has_p1 & (d_lig == 2)))
                 stats["flux_lig_gen"] = stats.get("flux_lig_gen", 0) + int(np.sum(has_p2))
+                stats["flux_lig_gen_prebio"] = stats.get("flux_lig_gen_prebio", 0) + int(np.sum(has_p2 & (~is_bonded_cat)))
+                stats["flux_lig_gen_bonded"] = stats.get("flux_lig_gen_bonded", 0) + int(np.sum(has_p2 & is_bonded_cat))
                 stats["flux_lig_gen_d0"] = stats.get("flux_lig_gen_d0", 0) + int(np.sum(has_p2 & (d_lig == 0)))
                 stats["flux_lig_gen_d1"] = stats.get("flux_lig_gen_d1", 0) + int(np.sum(has_p2 & (d_lig == 1)))
                 stats["flux_lig_gen_d2"] = stats.get("flux_lig_gen_d2", 0) + int(np.sum(has_p2 & (d_lig == 2)))

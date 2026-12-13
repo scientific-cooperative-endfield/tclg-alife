@@ -89,7 +89,10 @@ For bonded catalysts, $d = \text{popcount}(K \oplus \text{Lock})$:
 3. **Strictly Segregated Ligation (`LOCK_LIG`, `E_bond = 3`):**
    - Requires `energy[C] >= 3`, `n_int_bonds < 3` (anti-2×2-brick), `V_max`, and **Anti-Crosslink** (never bonds along `pair_dir`).
    - **Priority 1 (Templated Nascent Ligation):** pairs `(A, B)` where at least one is `nascent == 1` and the bond is perpendicular to `pair_dir` (both `nascent == 1` with equal `pair_dir`, OR one `nascent == 1` and the other already bonded `bonds != 0`). Runs at full catalytic rate `1.0 * p_lig(d)`.
-   - **Priority 2 (General Ligation):** pairs `(A, B)` where **BOTH are mature (`nascent[A] == 0` AND `nascent[B] == 0`)**. General ligation NEVER touches `nascent == 1` monomers, and is attenuated by the entropic effective-molarity factor `p_lig_gen_mult` (default `0.15`, per-world configurable), running at `p_lig_gen_mult * p_lig(d)`. ($\Delta\Phi = -1$).
+   - **Priority 2 (General Ligation):** pairs `(A, B)` where **BOTH are mature (`nascent[A] == 0` AND `nascent[B] == 0`)**. General ligation NEVER touches `nascent == 1` monomers. For bonded catalysts (`bonds[C] != 0`), it is attenuated by `p_lig_gen_mult` (default `0.15`). For unbonded prebiotic catalysts (`bonds[C] == 0`), behavior is controlled by `prebio_lig_mode in {0, 1, 2}` (`v2.2`):
+     - `0` (exact `v2.1`): `1.0 * p_lig` for all mature pairs.
+     - `1` (soft): `1.0 * p_lig` for dimers (`deg(A)==0 and deg(B)==0`), `p_lig_gen_mult * p_lig` for chain extension (`deg(A)>0 or deg(B)>0`).
+     - `2` (strict dimer-only): `1.0 * p_lig` strictly for dimers (`deg(A)==0 and deg(B)==0`), `0.0` for any chain extension. ($\Delta\Phi = -1$).
 4. **Lock-and-Key Proteolysis & Lysis (`LOCK_BOND[r1, r2]`, `LOCK_LYSE[r]` — STRICT `d == 0`):**
    - **Bond Cleavage:** `C` (not incident to edge `(A, B)`, `energy[C] >= 1`) breaks `(A, B)` strictly if `d(K, LOCK_BOND[rA, rB]) == 0` (rate `0.3` if both `A, B` are `H`, else `1.0`), spending `1 E` ($\Delta\Phi = -3$).
    - **Monomer Lysis:** bonded `C` (`bonds[C] != 0`) digests unbonded residue `U` (`matter[U] >= 8, bonds[U] == 0`) into `S_0` (`energy[U] = 0, meta[U] = 0`) strictly if `d(K, LOCK_LYSE[rU]) == 0` (rate `0.3` if `U` is `H`, else `1.0`), gaining `+3 E` capped at `10` ($\Delta\Phi \le -1$).

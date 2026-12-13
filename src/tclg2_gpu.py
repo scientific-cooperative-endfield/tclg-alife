@@ -65,7 +65,9 @@ FLUX_LIG_GEN_D1 = 8
 FLUX_LIG_GEN_D2 = 9
 FLUX_BOND_BREAK = 10
 FLUX_LYSE = 11
-NUM_MISC_FLUX = 12
+FLUX_LIG_GEN_PREBIO = 12
+FLUX_LIG_GEN_BONDED = 13
+NUM_MISC_FLUX = 14
 
 
 if cuda is not None:
@@ -180,6 +182,7 @@ if cuda is not None:
         p_aff_bias,       # float32
         p_unzip_arr,      # float32
         p_lig_gen_arr,    # float32
+        p_prebio_mode,    # int32 (0=v2.1, 1=soft, 2=dimer-only)
         p_copy_err_arr,   # float32
         p_day_period,     # int32
         p_drift_per,      # int32
@@ -265,12 +268,14 @@ if cuda is not None:
         p_diss = p_diss_arr[b]
         hydro_bar = p_hydro_bar[b]
         p_lig_gen = p_lig_gen_arr[b]
+        prebio_mode = p_prebio_mode[b]
 
         # Local flux counters (flushed once per block at end)
         l_sub_dec = int32(0)
         l_poly_d0 = int32(0); l_poly_d1 = int32(0); l_poly_d2 = int32(0)
         l_lt_d0 = int32(0); l_lt_d1 = int32(0); l_lt_d2 = int32(0)
         l_lg_d0 = int32(0); l_lg_d1 = int32(0); l_lg_d2 = int32(0)
+        l_lg_prebio = int32(0); l_lg_bonded = int32(0)
         l_prot = int32(0)
         l_lyse = int32(0)
 
@@ -556,16 +561,31 @@ if cuda is not None:
                         elif ok_sk and _is_tpair(n_s, p_s, bs, n_ccw, p_ccw, bccw, d_sk):
                             lig_pick = int32(4); is_tmpl = True
                         else:
-                            # Priority 2: Mature-only general ligation (attenuated by p_lig_gen for bonded catalysts)
-                            gen_mult = p_lig_gen if is_bonded_cat else float32(1.0)
-                            if u_lig < (p_lig * gen_mult):
-                                if ok_cd and (not n_cw) and (not n_dg):
+                            # Priority 2: Mature-only general ligation (v2.2 prebio_lig_mode)
+                            if prebio_mode == int32(0):
+                                gen_mult = p_lig_gen if is_bonded_cat else float32(1.0)
+                                if u_lig < (p_lig * gen_mult):
+                                    if ok_cd and (not n_cw) and (not n_dg):
+                                        lig_pick = int32(1)
+                                    elif ok_kd and (not n_ccw) and (not n_dg):
+                                        lig_pick = int32(2)
+                                    elif ok_sc and (not n_s) and (not n_cw):
+                                        lig_pick = int32(3)
+                                    elif ok_sk and (not n_s) and (not n_ccw):
+                                        lig_pick = int32(4)
+                            else:
+                                ext_m = p_lig_gen if prebio_mode == int32(1) else float32(0.0)
+                                m_cd = p_lig_gen if is_bonded_cat else (float32(1.0) if (bcw == uint8(0) and bdiag == uint8(0)) else ext_m)
+                                m_kd = p_lig_gen if is_bonded_cat else (float32(1.0) if (bccw == uint8(0) and bdiag == uint8(0)) else ext_m)
+                                m_sc = p_lig_gen if is_bonded_cat else (float32(1.0) if (bs == uint8(0) and bcw == uint8(0)) else ext_m)
+                                m_sk = p_lig_gen if is_bonded_cat else (float32(1.0) if (bs == uint8(0) and bccw == uint8(0)) else ext_m)
+                                if ok_cd and (not n_cw) and (not n_dg) and (u_lig < (p_lig * m_cd)):
                                     lig_pick = int32(1)
-                                elif ok_kd and (not n_ccw) and (not n_dg):
+                                elif ok_kd and (not n_ccw) and (not n_dg) and (u_lig < (p_lig * m_kd)):
                                     lig_pick = int32(2)
-                                elif ok_sc and (not n_s) and (not n_cw):
+                                elif ok_sc and (not n_s) and (not n_cw) and (u_lig < (p_lig * m_sc)):
                                     lig_pick = int32(3)
-                                elif ok_sk and (not n_s) and (not n_ccw):
+                                elif ok_sk and (not n_s) and (not n_ccw) and (u_lig < (p_lig * m_sk)):
                                     lig_pick = int32(4)
 
                         if lig_pick > int32(0):
@@ -591,6 +611,10 @@ if cuda is not None:
                                 else:
                                     l_lt_d2 += int32(1)
                             else:
+                                if is_bonded_cat:
+                                    l_lg_bonded += int32(1)
+                                else:
+                                    l_lg_prebio += int32(1)
                                 if d_lig == uint8(0):
                                     l_lg_d0 += int32(1)
                                 elif d_lig == uint8(1):
@@ -900,6 +924,10 @@ if cuda is not None:
                 cuda.atomic.add(flux_misc, (b, FLUX_BOND_BREAK), int64(l_prot))
             if l_lyse > int32(0):
                 cuda.atomic.add(flux_misc, (b, FLUX_LYSE), int64(l_lyse))
+            if l_lg_prebio > int32(0):
+                cuda.atomic.add(flux_misc, (b, FLUX_LIG_GEN_PREBIO), int64(l_lg_prebio))
+            if l_lg_bonded > int32(0):
+                cuda.atomic.add(flux_misc, (b, FLUX_LIG_GEN_BONDED), int64(l_lg_bonded))
 
 
 class TCLG2GPUSimulator:
@@ -956,6 +984,7 @@ class TCLG2GPUSimulator:
         self.d_aff_bias = cuda.to_device(np.array([p.affinity_bias for p in self.params_list], dtype=np.float32))
         self.d_unzip = cuda.to_device(np.array([p.p_unzip for p in self.params_list], dtype=np.float32))
         self.d_lig_gen = cuda.to_device(np.array([p.p_lig_gen_mult for p in self.params_list], dtype=np.float32))
+        self.d_prebio_mode = cuda.to_device(np.array([p.prebio_lig_mode for p in self.params_list], dtype=np.int32))
         self.d_copy_err = cuda.to_device(np.array([p.p_copy_err for p in self.params_list], dtype=np.float32))
         self.d_day_per = cuda.to_device(np.array([p.day_period for p in self.params_list], dtype=np.int32))
         self.d_drift_per = cuda.to_device(np.array([p.light_drift_period for p in self.params_list], dtype=np.int32))
@@ -1004,6 +1033,7 @@ class TCLG2GPUSimulator:
                 self.d_aff_bias,
                 self.d_unzip,
                 self.d_lig_gen,
+                self.d_prebio_mode,
                 self.d_copy_err,
                 self.d_day_per,
                 self.d_drift_per,
