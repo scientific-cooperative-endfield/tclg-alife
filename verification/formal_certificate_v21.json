@@ -1,0 +1,104 @@
+{
+  "model": "TCLG v2.1 (prebio_lig_mode=0, Zero Verbs Chemistry)",
+  "lyapunov_potential": "Phi = sum(E) + 2*N_bonds + 4*N_monomers + sum_{m in 1..7}(m - 1)",
+  "theorems": {
+    "T1_mass_conservation": "PROVED_UNSAT",
+    "T2_bond_symmetry_valence_antibrick": "PROVED_UNSAT",
+    "T3_energy_and_meta_invariants": "PROVED_UNSAT",
+    "T4_lyapunov_monotonicity_photo0": "PROVED_UNSAT"
+  },
+  "exhaustive_transition_proofs": {
+    "thermal_dissipation": {
+      "cases_checked": 80,
+      "counterexamples": 0,
+      "status": "UNSAT",
+      "max_dPhi": -1
+    },
+    "substrate_relaxation": {
+      "cases_checked": 6,
+      "counterexamples": 0,
+      "status": "UNSAT",
+      "max_dPhi": -1
+    },
+    "thermal_bond_break": {
+      "cases_checked": 8192,
+      "counterexamples": 0,
+      "status": "UNSAT",
+      "max_dPhi": -2
+    },
+    "unbonded_monomer_decay": {
+      "cases_checked": 11264,
+      "counterexamples": 0,
+      "status": "UNSAT",
+      "max_dPhi": -4
+    },
+    "energy_conduction_and_prebiotic_cap": {
+      "cases_checked": 76,
+      "counterexamples": 0,
+      "status": "UNSAT",
+      "max_dPhi": 0
+    },
+    "polymer_pivot_and_kink": {
+      "cases_checked": 192,
+      "counterexamples": 0,
+      "status": "UNSAT",
+      "max_dPhi": 0
+    },
+    "reaction_catabolism": {
+      "cases_checked": 150,
+      "counterexamples": 0,
+      "status": "UNSAT",
+      "max_dPhi": -1
+    },
+    "reaction_template_synthesis": {
+      "cases_checked": 480,
+      "counterexamples": 0,
+      "status": "UNSAT",
+      "max_dPhi": -1
+    },
+    "reaction_ligation_anti_brick": {
+      "cases_checked": 14464,
+      "counterexamples": 0,
+      "status": "UNSAT",
+      "max_dPhi": -1
+    },
+    "reaction_proteolysis": {
+      "cases_checked": 8192,
+      "counterexamples": 0,
+      "status": "UNSAT",
+      "max_dPhi": -3
+    },
+    "reaction_monomer_lysis": {
+      "cases_checked": 968,
+      "counterexamples": 0,
+      "status": "UNSAT",
+      "max_dPhi": -1
+    }
+  },
+  "total_exhaustive_cases": 44064,
+  "implementation_fuzz_bridge": {
+    "blocks_fuzzed": 200000,
+    "violations": 0,
+    "elapsed_sec": 7.63,
+    "reactions_exercised": {
+      "flux_sub_decay": 7722,
+      "flux_cat": 3162,
+      "flux_poly": 870,
+      "flux_poly_d0": 155,
+      "flux_poly_d1": 482,
+      "flux_poly_d2": 233,
+      "flux_lig_tmpl": 415,
+      "flux_lig_tmpl_d0": 14,
+      "flux_lig_tmpl_d1": 371,
+      "flux_lig_tmpl_d2": 30,
+      "flux_lig_gen": 505,
+      "flux_lig_gen_prebio": 475,
+      "flux_lig_gen_bonded": 30,
+      "flux_lig_gen_d0": 2,
+      "flux_lig_gen_d1": 501,
+      "flux_lig_gen_d2": 2,
+      "flux_cleave_bond": 101,
+      "flux_lyse": 63
+    }
+  }
+}
