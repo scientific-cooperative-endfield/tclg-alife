@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+title: "TCLG: Thermodynamic Cellular Life Generator (v3.1-verified)"
+message: "If you use this software, data, or figures in your research, please cite the original work as below."
+type: software
+version: "3.1-verified"
+date-released: "2026-12-13"
+license: MIT
+repository-code: "https://github.com/scientific-cooperative-endfield/tclg-alife"
+authors:
+  - name: "Jeanne"
+keywords:
+  - artificial-life
+  - open-ended-evolution
+  - lattice-gas
+  - thermodynamics
+  - lyapunov-function
+  - formal-verification
+  - cuda

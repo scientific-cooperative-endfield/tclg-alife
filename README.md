@@ -55,18 +55,22 @@ python3 -m scripts.phase0_v3_gpu_verify
 
 ---
 
-## Citation
+## License & Citation
+
+This repository is dual-licensed:
+- **Code** (`src/`, `scripts/`, `tests/`, `notebooks/`): **MIT License** — see [`LICENSE`](LICENSE).
+- **Documentation, figures, verification certificates, and scientific reports** (`docs/`, `docs/figures/`, `spec/`, `verification/`): **Creative Commons Attribution 4.0 International (CC BY 4.0)** — see [`LICENSE-CC-BY-4.0.txt`](LICENSE-CC-BY-4.0.txt) (attribution required).
+
+If you use this software, data, or figures in your research, please cite the original work (see [`CITATION.cff`](CITATION.cff)):
 
 ```bibtex
 @software{tclg_v31_verified,
-  title        = {TCLG: Thermo-Catalytic Lattice Gas (v3.1-verified)},
+  author       = {Jeanne},
+  title        = {TCLG: Thermodynamic Cellular Life Generator (v3.1-verified)},
   year         = {2026},
-  version      = {v3.1-verified},
+  version      = {3.1-verified},
+  url          = {https://github.com/scientific-cooperative-endfield/tclg-alife},
   note         = {Zero-Verbs Thermodynamic Artificial Life Substrate with Formal UNSAT Lyapunov Verification},
   doi          = {10.5281/zenodo.PENDING}
 }
 ```
-
-## License
-
-MIT License (research & reproducibility release).
