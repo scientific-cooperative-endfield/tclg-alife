@@ -276,13 +276,11 @@ if cuda is not None:
             ef[2] = e_field[0, y1, ex1]; ef[3] = e_field[0, y1, ex0]
 
         # Stateless counter-based PRNG matching _BlockPRNG in tclg3_cpu.py
-        rng_s = uint32(
-            uint32(seed) * uint32(0x9E3779B1)
-            ^ uint32(step_idx) * uint32(0x85EBCA77)
-            ^ uint32(b) * uint32(0xC2B2AE3D)
-            ^ uint32(by) * uint32(0x27D4EB2F)
-            ^ uint32(bx) * uint32(0x165667B1)
-        )
+        rng_s = uint32(seed)
+        rng_s = _hash32_dev(rng_s ^ uint32(uint32(b) * uint32(0x9E3779B1)))
+        rng_s = _hash32_dev(rng_s ^ uint32(uint32(step_idx) * uint32(0x85EBCA77)))
+        rng_s = _hash32_dev(rng_s ^ uint32(uint32(by) * uint32(0xC2B2AE3D)))
+        rng_s = _hash32_dev(rng_s ^ uint32(uint32(bx) * uint32(0x27D4EB2F)))
         rng_s, r_rot = _rng_next_u32(rng_s)
         rot = int32(r_rot & uint32(3))
 
