@@ -882,7 +882,7 @@ class TCLG2GPUSimulator:
 
         ef = state.e_field
         if ef.ndim == 2:
-            ef_b = np.broadcast_to(ef[None, :, :], (b_size, h, w)).astype(np.float32, copy=True)
+            ef_b = np.ascontiguousarray(np.broadcast_to(ef[None, :, :], (b_size, h, w)), dtype=np.float32)
         else:
             ef_b = np.ascontiguousarray(ef, dtype=np.float32)
 
