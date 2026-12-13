@@ -432,3 +432,42 @@ def test_prebio_dimer_only_isolation() -> None:
         step_lattice_v2(st, params, seed=7000 + trial, stats=stats)
         ext2_hits += stats.get("flux_lig_gen_prebio", 0)
     assert ext2_hits == 0, f"mode=2 illegally bonded (deg>=1, deg>=1) pair: {ext2_hits}"
+
+
+def test_iso_tag_strictly_passive() -> None:
+    """Verify iso_tag (1/2) has ZERO effect on (matter, bonds, energy, meta) and all flux counters over 200 steps."""
+    p = PhysicsParamsV2(temperature=0.003, photo_inflow=0.4, p_diss=0.03, p_copy_err=0.01, prebio_lig_mode=0)
+    s_none = init_lattice_v2(batch=2, height=16, width=16, seed=9191, substrate_density=0.35, monomer_density=0.20, init_sub_level=6)
+    # Seed a few dimers so POLY, LIG, CAT, LYSE all fire
+    rng = np.random.default_rng(9192)
+    for b in range(2):
+        for y in range(2, 14, 3):
+            for x in range(2, 12, 4):
+                s_none.matter[b, y, x] = np.uint8(MON_MIN + rng.integers(0, 8))
+                s_none.matter[b, y, x + 1] = np.uint8(MON_MIN + rng.integers(0, 8))
+                s_none.bonds[b, y, x] |= BOND_E
+                s_none.bonds[b, y, x + 1] |= BOND_W
+                s_none.energy[b, y, x] = np.uint8(6)
+                s_none.energy[b, y, x + 1] = np.uint8(6)
+
+    iso = np.zeros_like(s_none.matter)
+    iso[:, :8, :][s_none.matter[:, :8, :] >= MON_MIN] = np.uint8(1)
+    iso[:, 8:, :][s_none.matter[:, 8:, :] >= MON_MIN] = np.uint8(2)
+    s_iso = LatticeStateV2(
+        s_none.matter.copy(), s_none.bonds.copy(), s_none.energy.copy(),
+        s_none.meta.copy(), s_none.e_field.copy(), 0, iso_tag=iso,
+    )
+
+    st_a: dict[str, int] = {}; st_b: dict[str, int] = {}
+    for _ in range(200):
+        step_lattice_v2(s_none, p, seed=4242, stats=st_a)
+        step_lattice_v2(s_iso, p, seed=4242, stats=st_b)
+
+    assert np.array_equal(s_none.matter, s_iso.matter)
+    assert np.array_equal(s_none.bonds, s_iso.bonds)
+    assert np.array_equal(s_none.energy, s_iso.energy)
+    assert np.array_equal(s_none.meta, s_iso.meta)
+    assert st_a == st_b, f"Flux counter mismatch: {st_a} vs {st_b}"
+    # Verify substrates/vacuum have iso_tag == 0 and surviving monomers still carry tags 1/2
+    assert np.all(s_iso.iso_tag[s_iso.matter < MON_MIN] == 0)
+    assert int(np.sum(s_iso.iso_tag == 1)) > 0 and int(np.sum(s_iso.iso_tag == 2)) > 0

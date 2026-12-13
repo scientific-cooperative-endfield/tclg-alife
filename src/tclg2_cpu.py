@@ -200,6 +200,7 @@ def _build_quantum_chemistry(seed: int = CHEM_SEED) -> dict:
     }
 
 
+build_quantum_chemistry = _build_quantum_chemistry
 _CHEM = _build_quantum_chemistry(CHEM_SEED)
 PERM8: np.ndarray = _CHEM["PERM8"]
 LOCK_LIG: np.uint8 = _CHEM["LOCK_LIG"]
@@ -228,6 +229,7 @@ class PhysicsParamsV2:
     light_width_frac: float = 0.35
     n_light_bands: int = 1
     light_drift_period: int = 0
+    disable_predation: bool = False
 
 
 @dataclass
@@ -240,6 +242,7 @@ class LatticeStateV2:
     meta: np.ndarray     # (B, H, W) uint8 in 0..127
     e_field: np.ndarray  # (H, W) or (B, H, W) float32 in [0, 1]
     step: int = 0
+    iso_tag: np.ndarray | None = None  # Optional strictly passive isotopic lineage label (0, 1, 2)
 
 
 def make_photic_bands_v2(
@@ -398,8 +401,16 @@ def step_lattice_v2(
     params: PhysicsParamsV2,
     seed: int = 0,
     stats: dict[str, int] | None = None,
+    chem: dict | None = None,
 ) -> LatticeStateV2:
-    """Advance TCLG v2.0 lattice state by 1 Margolus 2x2 step (in-place)."""
+    """Advance TCLG v2.0/v2.1 lattice state by 1 Margolus 2x2 step (in-place)."""
+    perm8_t = PERM8 if chem is None else chem["PERM8"]
+    lock_lig_t = LOCK_LIG if chem is None else chem["LOCK_LIG"]
+    lock_poly_t = LOCK_POLY if chem is None else chem["LOCK_POLY"]
+    lock_cat_t = LOCK_CAT if chem is None else chem["LOCK_CAT"]
+    lock_lyse_t = LOCK_LYSE if chem is None else chem["LOCK_LYSE"]
+    lock_bond_t = LOCK_BOND if chem is None else chem["LOCK_BOND"]
+
     t = state.step
     oy, ox = MARGOLUS_OFFSETS[t & 3]
     b_size, h, w = state.matter.shape
@@ -409,6 +420,8 @@ def step_lattice_v2(
     bo = _pack_blocks(state.bonds, oy, ox)
     en = _pack_blocks(state.energy, oy, ox)
     me = _pack_blocks(state.meta, oy, ox)
+    has_iso = state.iso_tag is not None
+    iso = _pack_blocks(state.iso_tag, oy, ox) if has_iso else None
 
     ef_src = state.e_field
     if params.light_drift_period > 0:
@@ -486,6 +499,8 @@ def step_lattice_v2(
         mcw = _gather(m, cw); bcw = _gather(bo, cw); ecw = _gather(en, cw); mecw = _gather(me, cw)
         mccw = _gather(m, ccw); bccw = _gather(bo, ccw); eccw = _gather(en, ccw); meccw = _gather(me, ccw)
         mdiag = _gather(m, diag); bdiag = _gather(bo, diag); ediag = _gather(en, diag); mediag = _gather(me, diag)
+        if has_iso:
+            isos = _gather(iso, s); isocw = _gather(iso, cw); isoccw = _gather(iso, ccw); isodiag = _gather(iso, diag)
 
         # Fixed-schedule PRNG draws for this slot
         r_partner = rng.next_u32()
@@ -528,7 +543,7 @@ def step_lattice_v2(
         )
         geo = np.where(is_bonded_cat, geo_bonded, np.uint8(0))
         raw_idx = ((r_c.astype(np.int32) << 5) | (r_p.astype(np.int32) << 2) | geo.astype(np.int32))
-        key_k = PERM8[raw_idx]
+        key_k = perm8_t[raw_idx]
 
         acted = np.zeros_like(is_mon_s)
 
@@ -551,7 +566,7 @@ def step_lattice_v2(
         for hi_v, lo_v in CAT_CHANNELS:
             match_hi = sub_hi == hi_v
             if np.any(match_hi):
-                d_ch = POPCOUNT8[key_k ^ np.uint8(LOCK_CAT[hi_v, lo_v])]
+                d_ch = POPCOUNT8[key_k ^ np.uint8(lock_cat_t[hi_v, lo_v])]
                 better = match_hi & (d_ch < best_d_cat)
                 best_d_cat = np.where(better, d_ch, best_d_cat)
                 best_lo_cat = np.where(better, np.uint8(lo_v), best_lo_cat)
@@ -571,7 +586,7 @@ def step_lattice_v2(
                 stats["flux_cat"] = stats.get("flux_cat", 0) + int(np.sum(fire_cat_early))
 
         # ---- Reaction 2: Template Synthesis (LOCK_POLY, STRICT bonds[C] != 0, d<=2 gradient) ----
-        d_poly = POPCOUNT8[key_k ^ LOCK_POLY]
+        d_poly = POPCOUNT8[key_k ^ lock_poly_t]
         p_poly = np.where(
             d_poly == 0, np.float32(1.0),
             np.where(d_poly == 1, np.float32(0.25), np.where(d_poly == 2, np.float32(0.04), np.float32(0.0))),
@@ -654,6 +669,15 @@ def step_lattice_v2(
             mdiag = np.where(fire_poly & sel_dg, prod_m, mdiag)
             ediag = np.where(fire_poly & sel_dg, np.uint8(0), ediag)
             mediag = np.where(fire_poly & sel_dg, nasc_me, mediag)
+            if has_iso:
+                tmpl_iso = np.where(
+                    sel_dg, np.where(dg_use_cw, isocw, isoccw),
+                    np.where(sel_cw1 | sel_cw3, isodiag,
+                    np.where(sel_ccw1 | sel_ccw3, isodiag, isos)),
+                )
+                isocw = np.where(fire_poly & sel_cw, tmpl_iso, isocw)
+                isoccw = np.where(fire_poly & sel_ccw, tmpl_iso, isoccw)
+                isodiag = np.where(fire_poly & sel_dg, tmpl_iso, isodiag)
             acted = acted | fire_poly
             if stats is not None:
                 stats["flux_poly"] = stats.get("flux_poly", 0) + int(np.sum(fire_poly))
@@ -662,7 +686,7 @@ def step_lattice_v2(
                 stats["flux_poly_d2"] = stats.get("flux_poly_d2", 0) + int(np.sum(fire_poly & (d_poly == 2)))
 
         # ---- Reaction 3: Strictly Segregated Ligation (LOCK_LIG, E_bond=3, d<=2 gradient for bonded) ----
-        d_lig = POPCOUNT8[key_k ^ LOCK_LIG]
+        d_lig = POPCOUNT8[key_k ^ lock_lig_t]
         p_lig = _cat_prob_from_dist(d_lig, is_bonded_cat, allow_d2=True)
 
         n_int_bonds = (
@@ -788,16 +812,16 @@ def step_lattice_v2(
                 stats["flux_cat"] = stats.get("flux_cat", 0) + int(np.sum(fire_cat_late))
 
         # ---- Reaction 4a: Lock-and-Key Foreign Bond Proteolysis (STRICT d == 0, 0.3x H-H armor, cost 1 E) ----
-        can_prot = is_bonded_cat & (~acted) & (es >= 1)
+        can_prot = (not params.disable_predation) & is_bonded_cat & (~acted) & (es >= 1)
         has_e_cd = (bcw & cw_diag_bit_cw) != 0
         has_e_kd = (bccw & ccw_diag_bit_ccw) != 0
-        if np.any(can_prot & (has_e_cd | has_e_kd)):
+        if (not params.disable_predation) and np.any(can_prot & (has_e_cd | has_e_kd)):
             r_cw = np.where(mcw >= MON_MIN, mcw - np.uint8(MON_MIN), np.uint8(0))
             r_ccw = np.where(mccw >= MON_MIN, mccw - np.uint8(MON_MIN), np.uint8(0))
             r_dg = np.where(mdiag >= MON_MIN, mdiag - np.uint8(MON_MIN), np.uint8(0))
 
-            d_bcd = POPCOUNT8[key_k ^ LOCK_BOND[r_cw, r_dg]]
-            d_bkd = POPCOUNT8[key_k ^ LOCK_BOND[r_ccw, r_dg]]
+            d_bcd = POPCOUNT8[key_k ^ lock_bond_t[r_cw, r_dg]]
+            d_bkd = POPCOUNT8[key_k ^ lock_bond_t[r_ccw, r_dg]]
 
             hh_cd = (IS_HYDRO[mcw] != 0) & (IS_HYDRO[mdiag] != 0)
             hh_kd = (IS_HYDRO[mccw] != 0) & (IS_HYDRO[mdiag] != 0)
@@ -819,15 +843,15 @@ def step_lattice_v2(
                 stats["flux_cleave_bond"] = stats.get("flux_cleave_bond", 0) + int(np.sum(fire_prot))
 
         # ---- Reaction 4b: Lock-and-Key Unbonded Monomer Lysis (STRICT d == 0, 0.3x H armor, +3 E) ----
-        can_lyse = is_bonded_cat & (~acted)
+        can_lyse = (not params.disable_predation) & is_bonded_cat & (~acted)
         ub_cw = (mcw >= MON_MIN) & (bcw == 0)
         ub_ccw = (mccw >= MON_MIN) & (bccw == 0)
-        if np.any(can_lyse & (ub_cw | ub_ccw)):
+        if (not params.disable_predation) and np.any(can_lyse & (ub_cw | ub_ccw)):
             r_cw = np.where(mcw >= MON_MIN, mcw - np.uint8(MON_MIN), np.uint8(0))
             r_ccw = np.where(mccw >= MON_MIN, mccw - np.uint8(MON_MIN), np.uint8(0))
 
-            d_lcw = POPCOUNT8[key_k ^ LOCK_LYSE[r_cw]]
-            d_lccw = POPCOUNT8[key_k ^ LOCK_LYSE[r_ccw]]
+            d_lcw = POPCOUNT8[key_k ^ lock_lyse_t[r_cw]]
+            d_lccw = POPCOUNT8[key_k ^ lock_lyse_t[r_ccw]]
 
             p_lcw = np.where(d_lcw == 0, np.where(IS_HYDRO[mcw] != 0, np.float32(0.3), np.float32(1.0)), np.float32(0.0))
             p_lccw = np.where(d_lccw == 0, np.where(IS_HYDRO[mccw] != 0, np.float32(0.3), np.float32(1.0)), np.float32(0.0))
@@ -843,6 +867,9 @@ def step_lattice_v2(
             mccw = np.where(ly_ccw, np.uint8(SUB_MIN), mccw)
             eccw = np.where(ly_ccw, np.uint8(0), eccw)
             meccw = np.where(ly_ccw, np.uint8(0), meccw)
+            if has_iso:
+                isocw = np.where(ly_cw, np.uint8(0), isocw)
+                isoccw = np.where(ly_ccw, np.uint8(0), isoccw)
             acted = acted | fire_lyse
             if stats is not None:
                 stats["flux_lyse"] = stats.get("flux_lyse", 0) + int(np.sum(fire_lyse))
@@ -851,6 +878,8 @@ def step_lattice_v2(
         _scatter(m, cw, mcw); _scatter(bo, cw, bcw); _scatter(en, cw, ecw); _scatter(me, cw, mecw)
         _scatter(m, ccw, mccw); _scatter(bo, ccw, bccw); _scatter(en, ccw, eccw); _scatter(me, ccw, meccw)
         _scatter(m, diag, mdiag); _scatter(bo, diag, bdiag); _scatter(en, diag, ediag); _scatter(me, diag, mediag)
+        if has_iso:
+            _scatter(iso, s, isos); _scatter(iso, cw, isocw); _scatter(iso, ccw, isoccw); _scatter(iso, diag, isodiag)
 
     # ------------------------------------------------------------------
     # Sub-phase 3: Thermal Bond Breaking, Unbonded Monomer Decay & H-Bond Unzipping
@@ -875,6 +904,9 @@ def step_lattice_v2(
             _scatter(m, s, np.where(do_dec, np.uint8(SUB_MIN), ms))
             _scatter(en, s, np.where(do_dec, np.uint8(0), es))
             _scatter(me, s, np.where(do_dec, np.uint8(0), mes))
+            if has_iso:
+                isos = _gather(iso, s)
+                _scatter(iso, s, np.where(do_dec, np.uint8(0), isos))
 
     # Sub-phase 3b: H-bond check & thermal unzipping
     p_uz = np.float32(params.p_unzip)
@@ -957,6 +989,10 @@ def step_lattice_v2(
         _scatter(en, v_slot, np.where(do_sw, eu, ev))
         _scatter(me, u_slot, np.where(do_sw, mev & META_LOW_MASK, meu))
         _scatter(me, v_slot, np.where(do_sw, meu & META_LOW_MASK, mev))
+        if has_iso:
+            iu = _gather(iso, u_slot); iv = _gather(iso, v_slot)
+            _scatter(iso, u_slot, np.where(do_sw, iv, iu))
+            _scatter(iso, v_slot, np.where(do_sw, iu, iv))
 
     # ------------------------------------------------------------------
     # Sub-phase 4c: Polymer Thermal Mobility (Degree-1 Pivot & Degree-2 Kink Flip)
@@ -1007,11 +1043,17 @@ def step_lattice_v2(
             _scatter(me, v_slot, np.where(do_move, meu & META_LOW_MASK, mev))
             _scatter(bo, u_slot, bu_n); _scatter(bo, v_slot, bv_n)
             _scatter(bo, cw_slot, bcw_n); _scatter(bo, ccw_slot, bccw_n)
+            if has_iso:
+                iu = _gather(iso, u_slot); iv = _gather(iso, v_slot)
+                _scatter(iso, u_slot, np.where(do_move, iv, iu))
+                _scatter(iso, v_slot, np.where(do_move, iu, iv))
             moved = moved | do_move
 
     state.matter = _unpack_blocks(m, oy, ox)
     state.bonds = _unpack_blocks(bo, oy, ox)
     state.energy = _unpack_blocks(en, oy, ox)
     state.meta = _unpack_blocks(me, oy, ox)
+    if has_iso:
+        state.iso_tag = _unpack_blocks(iso, oy, ox)
     state.step += 1
     return state

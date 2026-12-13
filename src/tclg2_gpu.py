@@ -162,6 +162,7 @@ if cuda is not None:
         bonds,            # (B, H, W) uint8
         energy,           # (B, H, W) uint8
         meta,             # (B, H, W) uint8
+        iso_tag,          # (B, H, W) uint8 (strictly passive, only touched if use_iso != 0)
         e_field,          # (B, H, W) float32
         # Chemistry lookup tables (read-only)
         perm8,            # (256,) uint8
@@ -186,14 +187,16 @@ if cuda is not None:
         p_copy_err_arr,   # float32
         p_day_period,     # int32
         p_drift_per,      # int32
+        p_dis_pred,       # int32 (0=normal, 1=KO_PRED)
         # Step scalars
         step_idx,         # int32
         seed,             # uint32
         oy,               # int32
         ox,               # int32
+        use_iso,          # int32 (0 or 1)
         # Passive telemetry accumulators
         flux_cat_chan,    # (B, 15) int64
-        flux_misc,        # (B, 6) int64
+        flux_misc,        # (B, 14) int64
         record_flux,      # int32 (0 or 1)
     ):
         b = cuda.blockIdx.z
@@ -226,6 +229,7 @@ if cuda is not None:
         bo = cuda.local.array(4, dtype=uint8)
         en = cuda.local.array(4, dtype=uint8)
         me = cuda.local.array(4, dtype=uint8)
+        iso = cuda.local.array(4, dtype=uint8)
         ef = cuda.local.array(4, dtype=float32)
 
         drift_per = p_drift_per[b]
@@ -240,6 +244,7 @@ if cuda is not None:
             bo[i] = bonds[b, yy, xx]
             en[i] = energy[b, yy, xx]
             me[i] = meta[b, yy, xx]
+            iso[i] = iso_tag[b, yy, xx] if use_iso != int32(0) else uint8(0)
             ex = xx - drift
             if ex < 0:
                 ex += W
@@ -269,6 +274,7 @@ if cuda is not None:
         hydro_bar = p_hydro_bar[b]
         p_lig_gen = p_lig_gen_arr[b]
         prebio_mode = p_prebio_mode[b]
+        dis_pred = p_dis_pred[b] != int32(0)
 
         # Local flux counters (flushed once per block at end)
         l_sub_dec = int32(0)
@@ -480,22 +486,28 @@ if cuda is not None:
                             if sel_mode == int32(1):
                                 dg_use_cw = cw_bmat and ((not ccw_bmat) or ((r_partner & uint32(2)) == uint32(0)))
                                 tmpl_m = mcw if dg_use_cw else mccw
+                                tmpl_iso = iso[cw] if dg_use_cw else iso[ccw]
                                 pdir_val = uint8(s & 3) if dg_use_cw else uint8((s + 3) & 3)
                             elif sel_mode == int32(6):
                                 dg_use_cw = cw_mat and ((not ccw_mat) or ((r_partner & uint32(2)) == uint32(0)))
                                 tmpl_m = mcw if dg_use_cw else mccw
+                                tmpl_iso = iso[cw] if dg_use_cw else iso[ccw]
                                 pdir_val = uint8(s & 3) if dg_use_cw else uint8((s + 3) & 3)
                             elif sel_mode == int32(2) or sel_mode == int32(7):
                                 tmpl_m = mdiag
+                                tmpl_iso = iso[diag]
                                 pdir_val = ccw_dir
                             elif sel_mode == int32(3) or sel_mode == int32(8):
                                 tmpl_m = mdiag
+                                tmpl_iso = iso[diag]
                                 pdir_val = cw_dir
                             elif sel_mode == int32(4):
                                 tmpl_m = ms
+                                tmpl_iso = iso[s]
                                 pdir_val = uint8((s + 3) & 3)
                             else:
                                 tmpl_m = ms
+                                tmpl_iso = iso[s]
                                 pdir_val = uint8(s & 3)
 
                             err_m = uint8((r_err_type % uint32(8)) + uint32(MON_MIN))
@@ -505,10 +517,16 @@ if cuda is not None:
                             es = uint8(es - cost_poly)
                             if sel_mode == int32(1) or sel_mode == int32(6):
                                 mdiag = prod_m; ediag = uint8(0); mediag = nasc_me
+                                if use_iso != int32(0):
+                                    iso[diag] = tmpl_iso
                             elif sel_mode == int32(2) or sel_mode == int32(4) or sel_mode == int32(7):
                                 mcw = prod_m; ecw = uint8(0); mecw = nasc_me
+                                if use_iso != int32(0):
+                                    iso[cw] = tmpl_iso
                             else:
                                 mccw = prod_m; eccw = uint8(0); meccw = nasc_me
+                                if use_iso != int32(0):
+                                    iso[ccw] = tmpl_iso
                             acted = True
                             if d_poly == uint8(0):
                                 l_poly_d0 += int32(1)
@@ -641,7 +659,7 @@ if cuda is not None:
                     cuda.atomic.add(flux_cat_chan, (b, best_ch), int64(1))
 
             # ---- Reaction 4a: Lock-and-Key Foreign Bond Proteolysis (STRICT d == 0, 0.3x H-H armor) ----
-            if is_bonded_cat and (not acted) and es >= uint8(1):
+            if (not dis_pred) and is_bonded_cat and (not acted) and es >= uint8(1):
                 has_e_cd = (bcw & cw_diag_bit_cw) != uint8(0)
                 has_e_kd = (bccw & ccw_diag_bit_ccw) != uint8(0)
                 if has_e_cd or has_e_kd:
@@ -683,7 +701,7 @@ if cuda is not None:
                         l_prot += int32(1)
 
             # ---- Reaction 4b: Lock-and-Key Unbonded Monomer Lysis (STRICT d == 0, 0.3x H armor) ----
-            if is_bonded_cat and (not acted):
+            if (not dis_pred) and is_bonded_cat and (not acted):
                 ub_cw = (mcw >= uint8(MON_MIN)) and (bcw == uint8(0))
                 ub_ccw = (mccw >= uint8(MON_MIN)) and (bccw == uint8(0))
                 if ub_cw or ub_ccw:
@@ -716,8 +734,12 @@ if cuda is not None:
                         es = uint8(ne)
                         if ly_cw:
                             mcw = uint8(SUB_MIN); ecw = uint8(0); mecw = uint8(0)
+                            if use_iso != int32(0):
+                                iso[cw] = uint8(0)
                         else:
                             mccw = uint8(SUB_MIN); eccw = uint8(0); meccw = uint8(0)
+                            if use_iso != int32(0):
+                                iso[ccw] = uint8(0)
                         acted = True
                         l_lyse += int32(1)
 
@@ -747,6 +769,8 @@ if cuda is not None:
                     m[s] = uint8(SUB_MIN)
                     en[s] = uint8(0)
                     me[s] = uint8(0)
+                    if use_iso != int32(0):
+                        iso[s] = uint8(0)
 
         p_uz = p_unzip_arr[b]
         for k in range(4):
@@ -837,6 +861,8 @@ if cuda is not None:
                     tme = me[u_slot]
                     me[u_slot] = uint8(me[v_slot] & uint8(META_LOW_MASK))
                     me[v_slot] = uint8(tme & uint8(META_LOW_MASK))
+                    if use_iso != int32(0):
+                        ti = iso[u_slot]; iso[u_slot] = iso[v_slot]; iso[v_slot] = ti
 
         # ------------------------------------------------------------------
         # Sub-phase 4c: Polymer Thermal Mobility (Degree-1 Pivot & Degree-2 Kink Flip)
@@ -887,6 +913,8 @@ if cuda is not None:
                             tme = me[u_slot]
                             me[u_slot] = uint8(me[v_slot] & uint8(META_LOW_MASK))
                             me[v_slot] = uint8(tme & uint8(META_LOW_MASK))
+                            if use_iso != int32(0):
+                                ti = iso[u_slot]; iso[u_slot] = iso[v_slot]; iso[v_slot] = ti
                             moved = True
 
         # Store updated 2x2 block back to global memory
@@ -897,6 +925,8 @@ if cuda is not None:
             bonds[b, yy, xx] = bo[i]
             energy[b, yy, xx] = en[i]
             meta[b, yy, xx] = me[i]
+            if use_iso != int32(0):
+                iso_tag[b, yy, xx] = iso[i]
 
         # Flush local misc flux counters once per block
         if record_flux != int32(0):
@@ -937,6 +967,7 @@ class TCLG2GPUSimulator:
         self,
         state: LatticeStateV2,
         params: PhysicsParamsV2 | Sequence[PhysicsParamsV2],
+        chem: dict | None = None,
     ) -> None:
         if not HAS_CUDA:
             raise RuntimeError("CUDA is not available in this environment.")
@@ -964,15 +995,26 @@ class TCLG2GPUSimulator:
         self.d_bonds = cuda.to_device(np.ascontiguousarray(state.bonds, dtype=np.uint8))
         self.d_energy = cuda.to_device(np.ascontiguousarray(state.energy, dtype=np.uint8))
         self.d_meta = cuda.to_device(np.ascontiguousarray(state.meta, dtype=np.uint8))
+        self.use_iso = state.iso_tag is not None
+        iso_arr = np.ascontiguousarray(state.iso_tag, dtype=np.uint8) if self.use_iso else np.zeros((1, 1, 1), dtype=np.uint8)
+        self.d_iso_tag = cuda.to_device(iso_arr)
         self.d_e_field = cuda.to_device(ef_b)
 
-        # Chemistry lookup tables on GPU
-        self.d_perm8 = cuda.to_device(np.ascontiguousarray(PERM8, dtype=np.uint8))
+        # Chemistry lookup tables on GPU (default v2.1 or custom chem dict)
+        perm8_t = PERM8 if chem is None else chem["PERM8"]
+        lock_cat_t = LOCK_CAT if chem is None else chem["LOCK_CAT"]
+        cat_lock_arr = CAT_LOCK_ARR if chem is None else np.array([int(lock_cat_t[hi, lo]) for hi, lo in CAT_CHANNELS], dtype=np.uint8)
+        lock_lyse_t = LOCK_LYSE if chem is None else chem["LOCK_LYSE"]
+        lock_bond_t = LOCK_BOND if chem is None else chem["LOCK_BOND"]
+        self.lock_poly_val = np.uint8(LOCK_POLY if chem is None else chem["LOCK_POLY"])
+        self.lock_lig_val = np.uint8(LOCK_LIG if chem is None else chem["LOCK_LIG"])
+
+        self.d_perm8 = cuda.to_device(np.ascontiguousarray(perm8_t, dtype=np.uint8))
         self.d_cat_hi = cuda.to_device(CAT_HI_ARR)
         self.d_cat_lo = cuda.to_device(CAT_LO_ARR)
-        self.d_cat_lock = cuda.to_device(CAT_LOCK_ARR)
-        self.d_lock_lyse = cuda.to_device(np.ascontiguousarray(LOCK_LYSE, dtype=np.uint8))
-        self.d_lock_bond = cuda.to_device(np.ascontiguousarray(LOCK_BOND, dtype=np.uint8))
+        self.d_cat_lock = cuda.to_device(cat_lock_arr)
+        self.d_lock_lyse = cuda.to_device(np.ascontiguousarray(lock_lyse_t, dtype=np.uint8))
+        self.d_lock_bond = cuda.to_device(np.ascontiguousarray(lock_bond_t, dtype=np.uint8))
 
         # Per-world parameter arrays
         self.d_temp = cuda.to_device(np.array([p.temperature for p in self.params_list], dtype=np.float32))
@@ -988,6 +1030,7 @@ class TCLG2GPUSimulator:
         self.d_copy_err = cuda.to_device(np.array([p.p_copy_err for p in self.params_list], dtype=np.float32))
         self.d_day_per = cuda.to_device(np.array([p.day_period for p in self.params_list], dtype=np.int32))
         self.d_drift_per = cuda.to_device(np.array([p.light_drift_period for p in self.params_list], dtype=np.int32))
+        self.d_dis_pred = cuda.to_device(np.array([1 if p.disable_predation else 0 for p in self.params_list], dtype=np.int32))
 
         # Passive telemetry accumulators
         self.d_flux_cat_chan = cuda.to_device(np.zeros((b_size, 15), dtype=np.int64))
@@ -1008,6 +1051,7 @@ class TCLG2GPUSimulator:
     def step(self, n_steps: int = 1, seed: int = 0, record_flux: bool = True) -> None:
         s_u32 = np.uint32(seed & 0xFFFFFFFF)
         rf = np.int32(1 if record_flux else 0)
+        ui = np.int32(1 if self.use_iso else 0)
         for _ in range(n_steps):
             oy, ox = MARGOLUS_OFFSETS[self.step_idx & 3]
             _tclg2_step_kernel[self.bpg, self.tpb](
@@ -1015,6 +1059,7 @@ class TCLG2GPUSimulator:
                 self.d_bonds,
                 self.d_energy,
                 self.d_meta,
+                self.d_iso_tag,
                 self.d_e_field,
                 self.d_perm8,
                 self.d_cat_hi,
@@ -1022,8 +1067,8 @@ class TCLG2GPUSimulator:
                 self.d_cat_lock,
                 self.d_lock_lyse,
                 self.d_lock_bond,
-                np.uint8(LOCK_POLY),
-                np.uint8(LOCK_LIG),
+                self.lock_poly_val,
+                self.lock_lig_val,
                 self.d_temp,
                 self.d_photo,
                 self.d_diss,
@@ -1037,10 +1082,12 @@ class TCLG2GPUSimulator:
                 self.d_copy_err,
                 self.d_day_per,
                 self.d_drift_per,
+                self.d_dis_pred,
                 np.int32(self.step_idx),
                 s_u32,
                 np.int32(oy),
                 np.int32(ox),
+                ui,
                 self.d_flux_cat_chan,
                 self.d_flux_misc,
                 rf,
@@ -1059,6 +1106,7 @@ class TCLG2GPUSimulator:
             meta=self.d_meta.copy_to_host(),
             e_field=self.d_e_field.copy_to_host(),
             step=self.step_idx,
+            iso_tag=self.d_iso_tag.copy_to_host() if self.use_iso else None,
         )
 
     def save_checkpoint_npz(self, path: str | Path) -> None:
