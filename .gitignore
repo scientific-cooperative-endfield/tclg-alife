@@ -1,10 +1,26 @@
+# Heavy binary dumps, checkpoints, logs, and media
+*.npy
+*.npz
+*.pt
+*.pth
+*.tar.gz
+*.jsonl
+*.log
+*.mp4
+*.png
+
+# Keep tracked publication figures (verification/ is tracked by default)
+!figures/
+!figures/**/*.png
+!docs/figures/
+!docs/figures/**/*.png
+
+# Python & test caches
 __pycache__/
 *.py[cod]
 .pytest_cache/
-*.npz
-*.pt
-*.jsonl
-*.png
-*.mp4
+
+# Local run outputs and scratch directories
 checkpoints/
 runs/
+smt_audit/
